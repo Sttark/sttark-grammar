@@ -70,7 +70,17 @@ final class Controller: NSObject, NSMenuDelegate {
     var dotCardOpen = false
     var dotPinned = false                      // opened by a click: stays until a click elsewhere or Esc
     /// The tidy-up for the message as it is right now.
-    var tidy: Tidy? { tidyOn && !tidyDismissed.contains(value as String) ? tidyCache[value as String] : nil }
+    var tidy: Tidy? {
+        guard tidyOn, !tidyDismissed.contains(value as String), let t = tidyCache[value as String] else { return nil }
+        // with every fix the spell check found in it, so Tidy up never leaves one behind (worked out once per
+        // message and set of fixes: the dot asks many times a second)
+        let key = "\(value.hash) \(value.length) " + issues.map { "\($0.range.location):\($0.suggestion)" }.joined(separator: ",")
+        if let c = tidyWithFixes, c.key == key { return c.tidy }
+        let full = t.including(issues, from: value).keepingAddresses(from: value as String)
+        tidyWithFixes = (key, full)
+        return full
+    }
+    var tidyWithFixes: (key: String, tidy: Tidy)?
     /// Apps whose text box quietly undid a fix made through Accessibility; fixes there are pasted instead.
     var pasteOnly: Set<String> = []
     var appID: String { NSRunningApplication(processIdentifier: element.map(AX.pid) ?? 0)?.bundleIdentifier ?? appName }
@@ -133,6 +143,19 @@ final class Controller: NSObject, NSMenuDelegate {
 
     var dictionaryURL: URL { supportDir.appendingPathComponent("dictionary.txt") }
     let updater = Updater()
+    var menuOpen = false
+    /// A key typed into the key dialog is being tried with Anthropic or OpenAI and isn't saved yet.
+    var checkingKey = false
+
+    /// True while restarting for an update would get in the way, so the update waits for a quiet moment:
+    /// the menu or a dialog (a key, a shortcut) is open, a key is being checked, a fix or tidy-up is going in
+    /// (the clipboard holds the fix until it's put back), the text box changed in the last minute (you're typing,
+    /// or a fix just went in), a card is open, or a translation or read aloud is running.
+    var busyForUpdate: Bool {
+        menuOpen || NSApp.modalWindow != nil || checkingKey || editing
+            || Date().timeIntervalSince(lastChange) < 60 || Date().timeIntervalSince(lastOwnEdit) < 60
+            || card.isVisible || dotCardOpen || translator.busy || translator.visible || speaker.isReading
+    }
 
     var clickMonitor: Any?
 
@@ -168,6 +191,7 @@ final class Controller: NSObject, NSMenuDelegate {
         _ = Speaker.apiKey
         installKeyTap()
         updater.changed = { [weak self] in self?.updateStatus() }
+        updater.busy = { [weak self] in self?.busyForUpdate ?? false }
         updater.start()
         // the newest Haiku and Sonnet models, now and once a day
         let refreshModels = { Task { if let k = Checker.apiKey { await Model.refresh(key: k) } } }
@@ -195,9 +219,11 @@ final class Controller: NSObject, NSMenuDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
+        checkingKey = true
         Task {
             let ok = await Speaker.keyWorks(key)
             await MainActor.run {
+                self.checkingKey = false
                 if ok && Speaker.saveKey(key) {
                     let a = NSAlert()
                     let s = Action.readAloud.shortcut.map { " or press \($0.display)" } ?? ""
@@ -267,9 +293,11 @@ final class Controller: NSObject, NSMenuDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
+        checkingKey = true
         Task {
             let ok = await Checker.keyWorks(key)
             await MainActor.run {
+                self.checkingKey = false
                 if ok && Checker.saveKey(key) {
                     self.lastError = nil
                     self.failedAt = [:]
@@ -416,13 +444,84 @@ final class Controller: NSObject, NSMenuDelegate {
     /// The paragraphs you wrote: a forwarded or quoted email below them isn't checked or fixed.
     func paragraphs(_ s: NSString) -> [(NSRange, String)] {
         var out: [(NSRange, String)] = []
-        s.enumerateSubstrings(in: NSRange(location: 0, length: Diff.quoteStart(s) ?? s.length), options: [.byParagraphs]) { sub, r, _, _ in
+        s.enumerateSubstrings(in: NSRange(location: 0, length: quoteCut(s) ?? s.length), options: [.byParagraphs]) { sub, r, _, _ in
             if let sub { out.append((r, sub)) }
         }
         return out
     }
 
-    /// A fix never goes over an Asana mention chip: the paste would turn it into plain text.
+    /// Where a forwarded or quoted email starts in a text: by its words ("On … wrote:", "Forwarded message"), or
+    /// in the box we're in by Gmail's own quote block, whatever its words say. Nil when there's none.
+    func quoteCut(_ s: NSString) -> Int? {
+        let byWords = Diff.quoteStart(s)
+        guard let el = element, s.isEqual(to: value as String), let block = quoteBlockStart(el) else { return byWords }
+        if byWords.map({ block < $0 }) ?? true, !quoteNoted.contains(value.hash) {
+            quoteNoted.insert(value.hash)
+            note("quote: found by Gmail's quote block, not by its words: \(String(value.substring(from: block).prefix(120)).debugDescription)")
+        }
+        return min(byWords ?? block, block)
+    }
+    var quoteNoted: Set<Int> = []
+    var quoteKey = ""
+    var quoteFound: Int?
+
+    /// Gmail keeps a quoted or forwarded email in a block of its own (gmail_quote, with its "On … wrote:" or
+    /// "Forwarded message" line in gmail_attr): where that block's first words sit in our text, from the start of
+    /// their line. Looked for near the top of the box only, so a long email costs little.
+    func quoteBlockStart(_ el: AXUIElement) -> Int? {
+        let key = "\(value.hash) \(value.length)"
+        if key == quoteKey { return quoteFound }
+        quoteKey = key
+        quoteFound = nil
+        var seen = 0
+        func firstText(_ e: AXUIElement, _ depth: Int) -> String? {
+            seen += 1
+            guard seen < 400, depth < 8 else { return nil }
+            if AX.string(e, kAXRoleAttribute) == "AXStaticText" {
+                let t = (AX.string(e, kAXValueAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            for c in AX.children(e) { if let t = firstText(c, depth + 1) { return t } }
+            return nil
+        }
+        func block(_ e: AXUIElement, _ depth: Int) -> AXUIElement? {
+            seen += 1
+            guard seen < 300, depth < 3 else { return nil }
+            if Self.isQuoteBlock(e) { return e }
+            guard AX.string(e, kAXRoleAttribute) == "AXGroup" || depth == 0 else { return nil }
+            for c in AX.children(e) { if let hit = block(c, depth + 1) { return hit } }
+            return nil
+        }
+        guard let b = block(el, 0), let first = firstText(b, 0) else { return nil }
+        let r = value.range(of: first)
+        guard r.location != NSNotFound else { return nil }
+        var start = r.location
+        while start > 0, value.character(at: start - 1) != 10 { start -= 1 }
+        quoteFound = start
+        return start
+    }
+
+    /// The part of a text that's yours: everything before a forwarded or quoted email. The text is our copy of
+    /// the box or the message as you see it (blank lines added), which is cut where the quote block's line is.
+    func ownPart(_ s: NSString) -> String {
+        if let cut = quoteCut(s) { return s.substring(to: cut) }
+        if let el = element, let b = quoteBlockStart(el) {
+            let line = value.substring(from: b).components(separatedBy: "\n")[0]
+            let r = s.range(of: line)
+            if !line.isEmpty, r.location != NSNotFound { return s.substring(to: r.location) }
+        }
+        return s as String
+    }
+
+    /// How long the part you wrote is, without a quoted or forwarded email below it.
+    var ownLength: Int { quoteCut(value) ?? value.length }
+
+    static func isQuoteBlock(_ e: AXUIElement) -> Bool {
+        guard let cls = AX.attr(e, "AXDOMClassList") as? [String] else { return false }
+        return cls.contains { $0 == "gmail_quote" || $0 == "gmail_attr" || $0 == "gmail_quote_container" }
+    }
+
+    /// A fix never goes over a mention chip (Asana's, or a Gmail @mention): the paste would turn it into plain text.
     func notOnChip(_ i: Issue) -> Bool {
         guard let el = element, let chips = pills(el) else { return true }
         return !chips.ranges.contains { NSIntersectionRange($0, i.range).length > 0 || ($0.location <= i.range.location && i.range.location < $0.upperBound) }
@@ -466,8 +565,11 @@ final class Controller: NSObject, NSMenuDelegate {
         let inserted = new.substring(with: NSRange(location: p, length: ln - s - p)) as NSString
         let firstWord = inserted.length > 0 && Diff.isWordChar(inserted.character(at: 0))
         let lastWord = inserted.length > 0 && Diff.isWordChar(inserted.character(at: inserted.length - 1))
+        // a fix found at the end of a line (like a period after its last word) is wrong once you type on past it
+        let typedPastEnd = inserted.length > 0 && (p == lo || old.character(at: p) == 10 || old.character(at: p) == 13)
         issues = issues.compactMap { i in
             let r = i.range
+            if r.upperBound == p && typedPastEnd { return nil }
             if r.upperBound < p || (r.upperBound == p && !firstWord) { return i }
             if r.location > endOld || (r.location == endOld && !lastWord) { var c = i; c.range.location += delta; return c }
             return nil
@@ -614,9 +716,9 @@ final class Controller: NSObject, NSMenuDelegate {
 
     /// The message is long enough for a tidy-up check.
     var tidyEligible: Bool {
-        let key = Diff.flattenTags(Diff.ownPart(value as String))
+        let key = Diff.flattenTags(ownPart(value))
         let words = key.split(whereSeparator: \.isWhitespace).count, lines = key.split(separator: "\n").count
-        return tidyOn && value.length <= 8000 && (words >= 3 || lines >= 3)
+        return tidyOn && ownLength <= 8000 && (words >= 3 || lines >= 3)
     }
     /// You've paused long enough that the checks are about to go out (they go at 2 s): show it from 0.6 s on.
     var paused: Bool { Date().timeIntervalSince(lastChange) > 0.6 || Date().timeIntervalSince(lastOwnEdit) < 4 }
@@ -1004,9 +1106,9 @@ final class Controller: NSObject, NSMenuDelegate {
     /// The whole message goes to Claude once you pause, if it's long enough to have a layout.
     func sendTidyCheck(_ el: AXUIElement) {
         let key = value as String
-        guard tidyOn, !tidyInflight.contains(key), tidyInflight.count < 3, !tidyChecked.contains(key), value.length <= 8000 else { return }
+        guard tidyOn, !tidyInflight.contains(key), tidyInflight.count < 3, !tidyChecked.contains(key), ownLength <= 8000 else { return }
         // a tag counts as the name it shows, not as the lines a box like Google Chat reports for it
-        let flat = Diff.flattenTags(Diff.ownPart(key))
+        let flat = Diff.flattenTags(ownPart(value))
         let words = flat.split(whereSeparator: \.isWhitespace).count
         let lines = flat.split(separator: "\n").count
         guard words >= 3 || lines >= 3 else { return }   // the same floor as the spell check
@@ -1026,7 +1128,7 @@ final class Controller: NSObject, NSMenuDelegate {
             note("tidy: skipped in \(appName), couldn't find the text around its pictures")
             return
         }
-        // Asana's mention chips: the same rules as Google Chat's tags
+        // Asana's mention chips and Gmail's @mentions: the same rules as Google Chat's tags
         let chips = pills(el)
         if let chips, !pillsAtStart(chips) {
             tidyChecked.insert(key)
@@ -1038,7 +1140,7 @@ final class Controller: NSObject, NSMenuDelegate {
         // only what you wrote above a forwarded or quoted email
         // a real list in a web box comes through with each number or bullet on a line of its own ("1.\nDid…"):
         // put them back on their lines, or Claude "fixes" a list that's already right
-        let text = (pics?.text ?? chips?.text ?? Diff.flattenTags(Diff.ownPart(displayText(el))))
+        let text = (pics?.text ?? chips.map { Diff.ownPart($0.text) } ?? Diff.flattenTags(ownPart(displayText(el) as NSString)))
             .replacingOccurrences(of: #"(?m)^[ \t]*(\d+[.)]|[-•◦▪*])[ \t]*\n+"#, with: "$1 ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let pictureCount = pics.map { $0.runs.count - 1 } ?? 0
@@ -1138,23 +1240,84 @@ final class Controller: NSObject, NSMenuDelegate {
         return strip(AX.string(el, kAXValueAttribute) ?? "").hasPrefix(want)
     }
 
+    /// The same words in the same order and case, whatever the line breaks, blank lines or list marks: a box
+    /// that already reads like the tidy-up (Asana puts each list number on a line of its own).
+    static func sameWords(_ a: String, _ b: String) -> Bool {
+        let words = { (s: String) in
+            s.split(separator: "\n").map { $0.replacingOccurrences(of: #"^\s*(?:[-*•◦▪]|\d+[.)])?\s*"#, with: "", options: .regularExpression) }
+                .joined(separator: " ").split(whereSeparator: \.isWhitespace)
+        }
+        return words(a) == words(b)
+    }
+
     /// Tidy up replaces the whole message in one paste: Command-A, then a paste that carries a formatted copy
     /// (real lists, bold, blank lines) for rich boxes and a plain copy for plain ones. Nothing is typed after,
     /// and Return is never pressed (it sends in the Claude app and Slack).
+    /// What the last Tidy up meant to put in, to compare with what the box shows after it.
+    var tidyWanted = ""
+
+    /// Logs where the box differs from the tidy-up right after it goes in, and anything that changes in the next
+    /// two seconds while you aren't typing, so a stray character (a doubled comma) can be traced to its source.
+    func watchAfterTidy(_ el: AXUIElement) {
+        let squash = { (s: String) in s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
+        let at = AX.string(el, kAXValueAttribute) ?? ""
+        // list marks show as the box's own bullets: compare the words, not the marks
+        let unmark = { (s: String) in s.replacingOccurrences(of: #"(?m)^\s*(?:[-*•◦▪]|\d+[.)])\s+"#, with: "", options: .regularExpression) }
+        let want = unmark(tidyWanted.replacingOccurrences(of: "**", with: ""))
+        if !squash(unmark(at)).contains(squash(want)), let d = Self.diffNote(squash(want), squash(unmark(at))) { note("tidy: box differs from the tidy-up: \(d)") }
+        for delay in [0.5, 2.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                // an empty box means the message was sent
+                guard let self, let now = AX.string(el, kAXValueAttribute), now != at,
+                      !now.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                let typed = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < delay
+                let ours = Date().timeIntervalSince(self.lastOwnEdit) < delay
+                let who = ours ? "this app" : typed ? "a key press" : "the box itself"
+                if let d = Self.diffNote(at, now) { note("tidy: \(delay)s later the box changed by \(who): \(d)") }
+            }
+        }
+    }
+
+    /// "…before[old]after…" -> "[new]": the one changed span between two texts, with a little context.
+    static func diffNote(_ a: String, _ b: String) -> String? {
+        let x = Array(a), y = Array(b)
+        var p = 0
+        while p < x.count, p < y.count, x[p] == y[p] { p += 1 }
+        var s = 0
+        while s < x.count - p, s < y.count - p, x[x.count - 1 - s] == y[y.count - 1 - s] { s += 1 }
+        if p == x.count && p == y.count { return nil }
+        let ctx = String(x[max(0, p - 20)..<p])
+        return "…\(ctx)[\(String(x[p..<(x.count - s)]))] -> [\(String(y[p..<(y.count - s)]))]".debugDescription
+    }
+
     func applyTidy() {
         guard let el = element, let t = tidy, !editing else { return }
+        tidyWanted = t.plain(blankLines: false)
         // pictures stay where they are: only the text around them is replaced
         if let pics = pictureSplit(el) {
-            guard !pics.runs.isEmpty, let pieces = t.split(pictures: pics.runs.count - 1) else {
+            guard !pics.runs.isEmpty, var pieces = t.split(pictures: pics.runs.count - 1) else {
                 pictureSkipped.insert(value as String)
                 tidyCache[value as String] = nil
                 note("tidy up refused in \(appName): couldn't line up the text around its pictures")
                 updateStatus()
                 return
             }
+            // Asana's mention chips at the start stay too: the first piece starts after them, as with no picture.
+            // Selecting from the chip's name failed every time in Asana, so the chip is never part of the selection.
+            var runs = pics.runs
+            if let chips = pills(el), pillsAtStart(chips), let last = chips.ranges.last, let r0 = runs.first,
+               r0.location <= last.location, last.upperBound <= r0.upperBound {
+                let (tail, ownLine) = Self.withoutNames(pieces[0], chips.names)
+                var start = last.upperBound
+                while start < r0.upperBound, let c = Unicode.Scalar(value.character(at: start)),
+                      c == " " || c == "\u{00A0}" || (ownLine && CharacterSet.whitespacesAndNewlines.contains(c)) { start += 1 }
+                runs[0] = NSRange(location: start, length: r0.upperBound - start)
+                pieces[0] = tail
+                note("tidy: around pictures after \(chips.names.count) mention\(chips.names.count == 1 ? "" : "s")")
+            }
             hideCard()
             editing = true
-            return applyTidyAroundPictures(el, pieces, runs: pics.runs, blankLines: !paragraphsSpaced(el) && !pIsSpaced.contains(appID))
+            return applyTidyAroundPictures(el, pieces, runs: runs, blankLines: !paragraphsSpaced(el) && !pIsSpaced.contains(appID))
         }
         hideCard()
         editing = true
@@ -1165,12 +1328,12 @@ final class Controller: NSObject, NSMenuDelegate {
         if let last = Diff.tags(in: value).last, Diff.tagsAtStart(value) {
             return applyTidyAfterTags(el, t, after: last.0.upperBound, names: Diff.tags(in: value).map(\.1), spaced: spaced)
         }
-        // Asana's mention chips at the start stay too, the same way
+        // Asana's mention chips and Gmail's @mentions at the start stay too, the same way, and a quoted email below
         if let chips = pills(el), pillsAtStart(chips), let last = chips.ranges.last {
-            return applyTidyAfterTags(el, t, after: last.upperBound, names: chips.names.map { "@" + $0 }, spaced: spaced, keepSpace: true)
+            return applyTidyAfterTags(el, t, after: last.upperBound, names: chips.names.map { "@" + $0 }, spaced: spaced, keepSpace: true, end: quoteCut(value))
         }
         // A forwarded or quoted email below stays as it is: paste only over what you wrote above it.
-        if let cut = Diff.quoteStart(value) {
+        if let cut = quoteCut(value) {
             return applyTidyAbove(el, t, end: cut, spaced: spaced)
         }
         let first = t.lines[0].text
@@ -1180,6 +1343,7 @@ final class Controller: NSObject, NSMenuDelegate {
             lastOwnEdit = Date()
             editing = false
             note(ok ? "tidy up done" : "tidy up didn't go in")
+            if ok { watchAfterTidy(el) }
             updateStatus()
         }
         Self.key(0, .maskCommand)                                       // Command-A
@@ -1187,7 +1351,8 @@ final class Controller: NSObject, NSMenuDelegate {
             let before = AX.string(el, kAXValueAttribute)
             let boxNow = { AX.boxText(el, upTo: (AX.string(el, kAXValueAttribute) ?? "").utf16.count) ?? "" }
             let shownBefore = boxNow()
-            self.paste(t.plain(blankLines: !spaced), html: t.html(blankLines: !spaced)) {
+            let plain = t.plain(blankLines: !spaced)
+            self.paste(plain, html: t.html(blankLines: !spaced)) {
                 // a whole message can take a moment to show up. Chrome's text leaves blank lines out, so a change
                 // to blank lines alone shows only in the box's own text.
                 Self.wait(until: { (AX.string(el, kAXValueAttribute) != before || boxNow() != shownBefore) && self.lineStartLive(el, first) }, tries: 100) { landed in
@@ -1196,13 +1361,23 @@ final class Controller: NSObject, NSMenuDelegate {
                         let changed = AX.string(el, kAXValueAttribute) != before
                         note("tidy paste didn't land as text\(changed ? "; undoing" : "")")
                         if changed { Self.key(6, .maskCommand) }            // Command-Z
-                        // nothing changed at all: the box already looks like the tidy-up, so stop offering it
-                        if !changed && t.bold.isEmpty {
+                        // Chrome now and then takes a paste and drops it (seen in the what-to-work-on page's message
+                        // box). A plain box, one with no parts inside it like a textarea, gets the text set straight in.
+                        if !changed && !Self.sameWords(before ?? "", plain) && AX.children(el).isEmpty && AX.setValue(el, plain) {
+                            return Self.wait(until: { AX.string(el, kAXValueAttribute) == plain }, tries: 33) { took in
+                                note("tidy: Chrome dropped the paste; the text \(took ? "went in directly" : "didn't go in directly either")")
+                                finish(took)
+                            }
+                        }
+                        // nothing changed at all and the words already match: the box already looks like the
+                        // tidy-up, so stop offering it
+                        let same = Self.sameWords(before ?? "", plain)
+                        if !changed && same && t.bold.isEmpty {
                             self.tidyDismissed.insert(self.value as String)
                             note("tidy: the paste changed nothing; offer dropped for this text")
                         }
                         // nothing showed because the only change was bold, which this box drops: stop offering it
-                        if !changed && !t.bold.isEmpty {
+                        if !changed && same && !t.bold.isEmpty {
                             self.noBold.insert(self.appID)
                             self.tidyDismissed.insert(self.value as String)
                             note("tidy: \(self.appName) drops bold; tidy-ups there leave it out from now on")
@@ -1229,40 +1404,47 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
 
+    /// The tidied text without the mention names it starts with (with or without their "@"), since the chips stay
+    /// in the box and only the text after them is pasted. ownLine: the names were the whole first line.
+    static func withoutNames(_ t: Tidy, _ names: [String]) -> (Tidy, ownLine: Bool) {
+        var tail = t
+        var head = tail.lines.first?.text ?? ""
+        for n in names {
+            head = head.trimmingCharacters(in: .whitespaces)
+            let bare = n.hasPrefix("@") ? String(n.dropFirst()) : n
+            for form in ["@" + bare, bare] where head.lowercased().hasPrefix(form.lowercased()) { head = String(head.dropFirst(form.count)); break }
+        }
+        head = head.trimmingCharacters(in: .whitespaces)
+        guard !tail.lines.isEmpty else { return (tail, false) }
+        if head.isEmpty { tail.lines.removeFirst(); if !tail.lines.isEmpty { tail.lines[0].blankBefore = false }; return (tail, true) }
+        tail.lines[0].text = head
+        return (tail, false)
+    }
+
     /// Tidy up for a message that starts with tags: the tidied text without its leading "@Name"s goes over the text
     /// after the last tag, never over the tags. If that text can't be selected exactly, nothing is pasted.
-    func applyTidyAfterTags(_ el: AXUIElement, _ t: Tidy, after tagEnd: Int, names: [String], spaced: Bool, keepSpace: Bool = false) {
+    func applyTidyAfterTags(_ el: AXUIElement, _ t: Tidy, after tagEnd: Int, names: [String], spaced: Bool, keepSpace: Bool = false, end: Int? = nil) {
         // Asana drops a space at the start of a paste: the space after the last mention stays out of the selection
         var start = tagEnd
         if keepSpace { while start < value.length, let c = Unicode.Scalar(value.character(at: start)), c == " " || c == "\u{00A0}" { start += 1 } }
         // mentions on a line of their own (the tidied first line is only the names): they keep their line and the
         // blank line under them, and the paste starts where your words start
-        var ownLine = false
-        do {
-            var h = t.lines.first?.text ?? ""
-            for n in names { h = h.trimmingCharacters(in: .whitespaces); if h.lowercased().hasPrefix(n.lowercased()) { h = String(h.dropFirst(n.count)) } }
-            ownLine = h.trimmingCharacters(in: .whitespaces).isEmpty
-        }
+        let (tail, ownLine) = Self.withoutNames(t, names)
         if ownLine { while start < value.length, let c = Unicode.Scalar(value.character(at: start)), CharacterSet.whitespacesAndNewlines.contains(c) || c == "\u{00A0}" { start += 1 } }
-        var tail = t
-        var head = tail.lines.first?.text ?? ""
-        for n in names {
-            head = head.trimmingCharacters(in: .whitespaces)
-            if head.lowercased().hasPrefix(n.lowercased()) { head = String(head.dropFirst(n.count)) }
-        }
-        head = head.trimmingCharacters(in: .whitespaces)
-        if head.isEmpty { tail.lines.removeFirst(); if !tail.lines.isEmpty { tail.lines[0].blankBefore = false } }
-        else { tail.lines[0].text = head }
         func finish(_ ok: Bool) {
             refresh(el)
             lastChange = Date()
             lastOwnEdit = Date()
             editing = false
             note(ok ? "tidy up done, tags kept" : "tidy up didn't go in")
+            if ok { watchAfterTidy(el) }
             updateStatus()
         }
-        guard let first = tail.lines.first?.text, start < value.length else { return finish(false) }
-        let range = NSRange(location: start, length: value.length - start)
+        // a quoted email below stays: up to the end of your last line, the empty lines before the quote stay
+        var stop = min(end ?? value.length, value.length)
+        if end != nil { while stop > start, let c = Unicode.Scalar(value.character(at: stop - 1)), CharacterSet.whitespacesAndNewlines.contains(c) { stop -= 1 } }
+        guard let first = tail.lines.first?.text, start < stop else { return finish(false) }
+        let range = NSRange(location: start, length: stop - start)
         let old = value.substring(with: range)
         let want = first.split(separator: " ").prefix(4).joined(separator: " ").lowercased()
         note("tidy up in \(appName) after \(names.count) tag\(names.count == 1 ? "" : "s"): \(tail.lines.count) lines")
@@ -1276,14 +1458,39 @@ final class Controller: NSObject, NSMenuDelegate {
             self.paste(lead + tail.plain(blankLines: !spaced), html: keepSpace ? tail.html(blankLines: !spaced) : nil) {
                 Self.wait(until: { let v = AX.string(el, kAXValueAttribute) ?? ""; return v != before && Diff.flattenTags(v).lowercased().contains(want) }, tries: 100) { landed in
                     if !landed { note("tidy paste after tags didn't show") }
-                    finish(landed)
+                    // Google Chat can start a pasted block of lines on a new line under the tag; the words go back
+                    // up beside it
+                    guard landed, !keepSpace, !ownLine, !old.hasPrefix("\n") else { return finish(landed) }
+                    self.joinAfterTag(el) { finish(landed) }
                 }
             }
         }
     }
 
-    /// Asana's mention chips (@Christopher Price, a task, a project): links the box shows as a name with its
-    /// picture. Its text gives only the name, with a stray line break or two, so they're read from the box's parts.
+    /// A line break right after the last tag that the tidy-up didn't ask for: the caret goes to the start of the
+    /// words below it and one Delete joins them back onto the tag's line. Only when the caret is seen there.
+    func joinAfterTag(_ el: AXUIElement, then: @escaping () -> Void) {
+        refresh(el)
+        guard let last = Diff.tags(in: value).last, last.0.upperBound < value.length, value.character(at: last.0.upperBound) == 10 else { return then() }
+        let at = NSRange(location: last.0.upperBound + 1, length: 0)
+        select(el, at)
+        Self.wait(until: { self.selection(el) == at }) { ok in
+            guard ok else { note("tidy: a line break came in after the tag; couldn't put the caret after it"); return then() }
+            let before = AX.string(el, kAXValueAttribute) ?? ""
+            Self.key(51, [])
+            Self.wait(until: { (AX.string(el, kAXValueAttribute) ?? "") != before }) { changed in
+                self.refresh(el)
+                let joined = Diff.tags(in: self.value).last.map { $0.0.upperBound >= self.value.length || self.value.character(at: $0.0.upperBound) != 10 } ?? false
+                note(changed && joined ? "tidy: a line break came in after the tag; joined the words back to it" : "tidy: a line break came in after the tag; Delete didn't join it")
+                then()
+            }
+        }
+    }
+
+    /// Mention chips: Asana's (@Christopher Price, a task, a project), links the box shows as a name with its
+    /// picture, whose text gives only the name with a stray line break or two; and Gmail's @mentions, links that
+    /// show "@Name". A paste over either turns it into plain text, so they're read from the box's parts. A chip in
+    /// a quoted or forwarded email below doesn't count.
     /// Each comes with where its name sits in our text, in order; and the message as you'd read it, each chip
     /// written as "@Name", paragraphs one per line.
     struct Pills { var names: [String]; var ranges: [NSRange]; var text: String }
@@ -1295,16 +1502,19 @@ final class Controller: NSObject, NSMenuDelegate {
         if key == pillsKey { return pillsFound }
         pillsKey = key
         pillsFound = nil
-        guard value.length <= 8000 else { return nil }
-        var names: [String] = [], seen = 0
+        guard ownLength <= 8000 else { return nil }
+        var names: [String] = [], seen = 0, quoted = false
         func isPill(_ e: AXUIElement) -> Bool {
-            AX.string(e, kAXRoleAttribute) == "AXLink" && ((AX.attr(e, "AXDOMClassList") as? [String])?.contains("HypertextLink-navigationPill") == true)
+            guard AX.string(e, kAXRoleAttribute) == "AXLink", let cls = AX.attr(e, "AXDOMClassList") as? [String] else { return false }
+            return cls.contains("HypertextLink-navigationPill") || cls.contains("gmail_plusreply")
         }
         func leafText(_ e: AXUIElement) -> String {
             seen += 1
-            guard seen < 3000 else { return "" }
+            guard seen < 3000, !quoted else { return "" }
+            if Self.isQuoteBlock(e) { quoted = true; return "" }
             if isPill(e) {
-                let name = AX.children(e).compactMap { AX.string($0, kAXValueAttribute) }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                var name = AX.children(e).compactMap { AX.string($0, kAXValueAttribute) }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                if name.hasPrefix("@") { name.removeFirst() }
                 names.append(name)
                 return "@" + name
             }
@@ -1331,12 +1541,22 @@ final class Controller: NSObject, NSMenuDelegate {
                 return [marker + head] + inner.dropFirst()
             }
         }
-        let paras = AX.children(el).flatMap(blockLines)
+        // words and chips side by side (Gmail's first line, which has no block of its own) make one line
+        var paras: [String] = [], inline = false
+        for c in AX.children(el) {
+            if ["AXStaticText", "AXLink"].contains(AX.string(c, kAXRoleAttribute) ?? "") {
+                let t = leafText(c)
+                if inline { paras[paras.count - 1] += t } else { paras.append(t) }
+                inline = true
+            } else { paras += blockLines(c); inline = false }
+        }
         guard !names.isEmpty else { return nil }
         var ranges: [NSRange] = [], from = 0
         for n in names {
-            let r = value.range(of: n, options: [], range: NSRange(location: from, length: value.length - from))
+            var r = value.range(of: n, options: [], range: NSRange(location: from, length: value.length - from))
             guard r.location != NSNotFound else { return nil }
+            // a Gmail mention shows its "@": it's part of the chip
+            if r.location > 0, value.character(at: r.location - 1) == 64 { r = NSRange(location: r.location - 1, length: r.length + 1) }
             ranges.append(r)
             from = r.upperBound
         }
@@ -1357,6 +1577,7 @@ final class Controller: NSObject, NSMenuDelegate {
         func walk(_ e: AXUIElement) {
             seen += 1
             guard seen < 4000, !quoted else { return }
+            if Self.isQuoteBlock(e) { quoted = true; return }
             let role = AX.string(e, kAXRoleAttribute) ?? ""
             if role == "AXImage", let f = AX.frame(e), f.height >= 32 || f.width >= 48 { pictures += 1; groups.append([]); return }
             if role == "AXStaticText" {
@@ -1412,6 +1633,7 @@ final class Controller: NSObject, NSMenuDelegate {
             lastOwnEdit = Date()
             editing = false
             note(ok ? "tidy up done around \(runs.count - 1) picture\(runs.count == 2 ? "" : "s")" : "tidy up stopped: \(why)")
+            if ok { watchAfterTidy(el) }
             updateStatus()
         }
         // a run that's empty (a picture at the very start) can't take new text
@@ -1474,6 +1696,7 @@ final class Controller: NSObject, NSMenuDelegate {
             lastOwnEdit = Date()
             editing = false
             note(ok ? "tidy up done, quoted email kept" : "tidy up didn't go in")
+            if ok { watchAfterTidy(el) }
             updateStatus()
         }
         // up to the end of your last line: the empty lines before the quote stay
@@ -1591,7 +1814,20 @@ final class Controller: NSObject, NSMenuDelegate {
         guard let cur = AX.string(el, kAXValueAttribute) as NSString?,
               whole.range.upperBound <= cur.length, cur.substring(with: whole.range) == whole.original else { done(false); return }
         // replace only the part that changes, never starting or ending with a space
-        let (r, fix) = Diff.tighten(whole.range, whole.suggestion, in: cur)
+        var (r, fix) = Diff.tighten(whole.range, whole.suggestion, in: cur)
+        // widening to whole words can reach into an Asana mention chip ("and" became "MacDonald and"), and a paste
+        // over a chip never takes: start after the chip, dropping the same unchanged letters from the fix
+        if let chips = pills(el), let c = chips.ranges.first(where: { NSIntersectionRange($0, r).length > 0 && $0.location <= r.location }) {
+            var lo = c.upperBound
+            // and past anything the chip leaves behind it that isn't a plain letter, digit or space
+            while lo < r.upperBound, !(Unicode.Scalar(cur.character(at: lo)).map { CharacterSet.alphanumerics.contains($0) || $0 == " " } ?? false) { lo += 1 }
+            let k = lo - r.location, o = Array(cur.substring(with: r).utf16), f = Array(fix.utf16)
+            guard k > 0, k < o.count, k <= f.count, Array(o[..<k]) == Array(f[..<k]) else {
+                note("fix '\(whole.original)' -> '\(whole.suggestion)' skipped: it would go over a mention"); done(false); return
+            }
+            r = NSRange(location: lo, length: r.upperBound - lo)
+            fix = String(utf16CodeUnits: Array(f[k...]), count: f.count - k)
+        }
         let i = Issue(range: r, original: cur.substring(with: r), suggestion: fix, kind: whole.kind, reason: whole.reason)
         let expected = cur.replacingCharacters(in: i.range, with: i.suggestion)
         // never type over text that isn't the flagged word
@@ -1700,6 +1936,15 @@ final class Controller: NSObject, NSMenuDelegate {
         }
     }
 
+    /// The clipboard's plain version, when its formatted version holds two or more paragraphs and the plain one
+    /// has blank lines between them.
+    static func plainOfParagraphs() -> String? {
+        let pb = NSPasteboard.general
+        guard let html = pb.string(forType: .html), let plain = pb.string(forType: .string), plain.contains("\n\n") else { return nil }
+        let paragraphs = html.components(separatedBy: "<p").count - 1
+        return paragraphs >= 2 ? plain : nil
+    }
+
     // MARK: keys: Tab takes the fix, Esc ignores it (only while a card is open), plus the shortcuts in the Shortcuts menu
 
     func installKeyTap() {
@@ -1725,6 +1970,18 @@ final class Controller: NSObject, NSMenuDelegate {
         let code = e.getIntegerValueField(.keyboardEventKeycode)
         let f = e.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
         if recordingShortcut { return false }
+        // Messages pastes a copy's formatted version and shows each paragraph as one line, so a copy from the
+        // Claude app loses its blank lines. When the copy has paragraphs, paste its plain version instead, which
+        // keeps them. (Our own paste comes back through here with only the plain version, so it passes.)
+        if code == 9 && f == .maskCommand && running,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.MobileSMS",
+           let plain = Self.plainOfParagraphs() {
+            DispatchQueue.main.async {
+                note("paste in Messages: plain copy, so the blank lines between paragraphs stay")
+                self.paste(plain) {}
+            }
+            return true
+        }
         // taken every time in a watched box, even with nothing to tidy, so a key like Option-` doesn't fall
         // through and start an accent on the next letter
         if Action.tidyUp.shortcut?.matches(e) == true && running && element != nil {
@@ -1811,6 +2068,9 @@ final class Controller: NSObject, NSMenuDelegate {
         let t = running && !issues.isEmpty ? " \(issues.count)" : ""
         if b.title != t { b.title = t; b.imagePosition = .imageLeading }
     }
+
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true }
+    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -1903,14 +2163,15 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     @objc func installUpdate() { updater.install() }
+    /// A new version installs right away; otherwise a dialog says why not.
     @objc func checkForUpdates() {
         updater.check(force: true) { msg in
+            if self.updater.available != nil { self.updater.install(); return }
             let a = NSAlert()
-            a.messageText = self.updater.available == nil ? "No update" : "Update ready"
+            a.messageText = "No update"
             a.informativeText = msg
-            if self.updater.available != nil { a.addButton(withTitle: "Update now"); a.addButton(withTitle: "Later") }
             NSApp.activate(ignoringOtherApps: true)
-            if a.runModal() == .alertFirstButtonReturn && self.updater.available != nil { self.updater.install() }
+            a.runModal()
         }
     }
     @objc func toggleTidy() { tidyOn.toggle(); if !tidyOn { hideCard() }; updateStatus() }

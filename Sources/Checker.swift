@@ -233,6 +233,53 @@ struct Tidy {
         return out
     }
 
+    /// The spell check's fixes that the tidied text still lacks, put in: Claude's tidy-up doesn't always repeat
+    /// them (it left "draft a google chat" alone while the spell check had Draft, Google and Chat). A fix goes in
+    /// where its word sits the same number of times, whole and with the same capitals, in the message and the
+    /// tidied text: the n-th one in the message is the n-th one there.
+    func including(_ fixes: [Issue], from source: NSString) -> Tidy {
+        var text = lines.map(\.text).joined(separator: "\n") as NSString
+        var changed = false
+        for f in fixes.sorted(by: { $0.range.location > $1.range.location }) where f.hasFix && !f.original.contains("\n") {
+            let word = NSRegularExpression.escapedPattern(for: f.original)
+            guard let re = try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}'’])" + word + "(?![\\p{L}\\p{N}'’])") else { continue }
+            let inSource = re.matches(in: source as String, range: NSRange(location: 0, length: source.length)).map(\.range)
+            let inTidy = re.matches(in: text as String, range: NSRange(location: 0, length: text.length)).map(\.range)
+            guard !inSource.isEmpty, inSource.count == inTidy.count, let n = inSource.firstIndex(where: { $0.location == f.range.location }) else { continue }
+            text = text.replacingCharacters(in: inTidy[n], with: f.suggestion) as NSString
+            changed = true
+        }
+        guard changed else { return self }
+        let fixed = (text as String).components(separatedBy: "\n")
+        guard fixed.count == lines.count else { return self }
+        var t = self
+        for i in t.lines.indices { t.lines[i].text = fixed[i] }
+        return t
+    }
+
+    /// Web and email addresses and paths exactly as you typed them: Claude's tidy-up sometimes capitalizes a
+    /// dictionary name inside one ("docs.sttark.com" -> "docs.Sttark.com"), which breaks the link.
+    func keepingAddresses(from source: String) -> Tidy {
+        let src = source as NSString
+        let addresses = Set(Diff.links(in: source).map { src.substring(with: $0) }.filter { !$0.hasPrefix("@") })
+        guard !addresses.isEmpty else { return self }
+        var t = self
+        for i in t.lines.indices {
+            let line = NSMutableString(string: t.lines[i].text)
+            for a in addresses {
+                var at = 0
+                while at < line.length {
+                    let r = line.range(of: a, options: .caseInsensitive, range: NSRange(location: at, length: line.length - at))
+                    guard r.location != NSNotFound else { break }
+                    line.replaceCharacters(in: r, with: a)
+                    at = r.location + (a as NSString).length
+                }
+            }
+            t.lines[i].text = line as String
+        }
+        return t
+    }
+
     /// For the card: markers shown as they'll look, numbered within each list.
     var preview: String {
         var n = 0
@@ -249,7 +296,7 @@ enum TidyChecker {
     static let system = """
     You tidy up the layout of a message the user is typing in another app, so it's easier to read. Return the whole message in "tidied".
     Work in two steps. First correct the words. Then decide the layout from the corrected message, as if it had been typed that way, and apply every rule below. A spelling fix is never the whole job when the layout rules call for more.
-    - Fix clear spelling and grammar mistakes, in American spelling (judgment, color, organize), the same as the spell check.
+    - Fix clear spelling and grammar mistakes, in American spelling (judgment, color, organize), the same as the spell check. A misspelled word becomes the word its letters spell ("grammer" -> "grammar"), never a brand, product or name the message doesn't already use.
     - Split a paragraph that runs separate points together. In a message with several paragraphs, put a blank line between them.
     - Count the separate things the message lists, asks for or asks about. Three or more, whether in one sentence (a request naming four things to cover counts) or across a few in a row (three or more questions in a row count), always become a list; this is not a judgment call, with every one of those things in it: a line of its own introducing the list that ends with a colon, then one item per line starting with "- ", or "1. ", "2. " when the order matters. Items start with a capital letter and have no period.
     - Wrap in **double asterisks** the one or two things a reader must not miss in a long message: a deadline or a required action, or else the one sentence that states the main point, so someone skimming still gets it. Bold the whole sentence or phrase, copied exactly. None in a short or casual message.
@@ -348,8 +395,8 @@ enum CheckError: Error, CustomStringConvertible {
 enum Checker {
     static let system = """
     You proofread text the user is typing in another app.
-    First write "corrected": the full text with only clear mistakes fixed, in American spelling (judgment, color, organize). Fix misspellings, wrong grammar, wrong word forms, every "a" or "an" that doesn't match the sound of the next word ("an little" -> "a little", "a hour" -> "an hour"), doubled words ("the the"), missing hyphens, and words that need a capital letter (names, brands, products, short forms like HVAC, PDF and USB, the word I, sentence starts). Keep the user's words, tone and casual style. Leave web addresses, email addresses, file paths and code exactly as typed. Sttark is the user's company and is spelled right, as are its addresses like sttark.com. Do not reword, shorten, or improve style. Treat the text as finished: if the last sentence has no period, question mark or exclamation point at the end, add one, unless the text is a list item (it starts with a marker like "1.", "-" or "•"). Only leave it off when the text clearly stops partway, like ending on "the", "to" or "and". Keep punctuation that is already correct. Keep all spacing and line breaks.
-    Then list every change you made in "issues", in the order they appear. For each: "original" is the exact wrong text copied character for character from the input, as short as possible (only the wrong word or words). "suggestion" is what replaces it. "kind" is spelling, grammar, or capitals. "reason" is at most 12 plain words. If the same mistake appears more than once, list each one. Every word that is not a real word or a known name must be fixed or listed, even when you're unsure. Fix it to your best guess from the sentence, preferring words from the user's dictionary. Only if you can't guess at all, like "somnerhqw", leave it as is in "corrected" and still list it, with "suggestion" the same as "original". Never list a word that is spelled right, including names of companies, products, apps and people (Asana, Onshape, Pantone); a word you would leave unchanged is not a mistake. If nothing is wrong, return the text unchanged and an empty list.
+    First write "corrected": the full text with only clear mistakes fixed, in American spelling (judgment, color, organize). Fix misspellings, wrong grammar, wrong word forms, every "a" or "an" that doesn't match the sound of the next word ("an little" -> "a little", "a hour" -> "an hour"), doubled words ("the the"), missing hyphens, and words that need a capital letter (names, brands, products, short forms like HVAC, PDF and USB, the word I, sentence starts). Keep the user's words, tone and casual style. Leave web addresses, email addresses, file paths and code exactly as typed. Sttark is the user's company and is spelled right, as are its addresses like sttark.com. Do not reword, shorten, or improve style. Treat the text as finished: if the last sentence has no period, question mark or exclamation point at the end, add one, unless the text is a list item (it starts with a marker like "1.", "-" or "•"). Only leave it off when the text clearly stops partway, like ending on "the", "to" or "and". Keep punctuation that is already correct. Keep all spacing and line breaks. When a word or phrase needs quote marks, add both marks.
+    Then list every change you made in "issues", in the order they appear. For each: "original" is the exact wrong text copied character for character from the input, as short as possible (only the wrong word or words). "suggestion" is what replaces it. "kind" is spelling, grammar, or capitals. "reason" is at most 12 plain words. If the same mistake appears more than once, list each one. Every word that is not a real word or a known name must be fixed or listed, even when you're unsure. Fix it to your best guess from the sentence, preferring words from the user's dictionary. A misspelled word becomes the word its letters spell ("grammer" -> "grammar"), never a brand, product or name the text doesn't already use. Only if you can't guess at all, like "somnerhqw", leave it as is in "corrected" and still list it, with "suggestion" the same as "original". Never list a word that is spelled right, including names of companies, products, apps and people (Asana, Onshape, Pantone); a word you would leave unchanged is not a mistake. If nothing is wrong, return the text unchanged and an empty list.
     The text may be unfinished: ignore a cut-off last word.
     """
 
@@ -414,7 +461,8 @@ enum Checker {
                 || (i.suggestion.contains("\n") && !i.original.contains("\n"))
                 || ["\"issues\"", "\"corrected\"", "Issues:", "{", "}"].contains { i.suggestion.contains($0) && !i.original.contains($0) }
         }
-        return CheckResult(issues: issues.sorted { $0.range.location < $1.range.location }, inputTokens: inTokens, outputTokens: outTokens)
+        issues = Diff.pairQuotes(issues.sorted { $0.range.location < $1.range.location }, in: text as NSString)
+        return CheckResult(issues: issues, inputTokens: inTokens, outputTokens: outTokens)
     }
 
     /// One request to Claude with a JSON reply. Returns the reply and the tokens used.
@@ -531,6 +579,46 @@ enum Diff {
         let head = NSMutableString(string: s.substring(to: last.0.upperBound))
         for (r, _) in tags(in: head).reversed() { head.replaceCharacters(in: r, with: "") }
         return (head as String).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Quote marks put around words come back as two fixes, one per mark, so they went in one at a time and the
+    /// text sat with a quote left open. A fix that only adds a quote mark joins the next one that does (on the
+    /// same line), as one fix over the words between. One with no partner stays only if it closes a quote the
+    /// text already opened.
+    static func pairQuotes(_ list: [Issue], in text: NSString) -> [Issue] {
+        let marks: Set<Character> = ["\"", "“", "”"]
+        func addsQuote(_ i: Issue) -> Bool {
+            let o = Array(i.original), s = Array(i.suggestion)
+            guard s.count == o.count + 1 else { return false }
+            for k in s.indices where marks.contains(s[k]) { var t = s; t.remove(at: k); if t == o { return true } }
+            return false
+        }
+        var out: [Issue] = [], k = 0
+        while k < list.count {
+            let a = list[k]
+            if addsQuote(a), k + 1 < list.count, addsQuote(list[k + 1]) {
+                let b = list[k + 1]
+                let gap = NSRange(location: a.range.upperBound, length: b.range.location - a.range.upperBound)
+                if gap.length >= 0, gap.length <= 80, !text.substring(with: gap).contains("\n") {
+                    let between = text.substring(with: gap)
+                    out.append(Issue(range: NSRange(location: a.range.location, length: b.range.upperBound - a.range.location),
+                                     original: a.original + between + b.original, suggestion: a.suggestion + between + b.suggestion,
+                                     kind: a.kind, reason: "Quote marks on both sides"))
+                    k += 2
+                    continue
+                }
+            }
+            if addsQuote(a) {
+                // alone: keep it only if the line it's on then has its quotes closed
+                let line = text.substring(with: text.lineRange(for: a.range)) as NSString
+                let at = a.range.location - text.lineRange(for: a.range).location
+                let after = line.replacingCharacters(in: NSRange(location: at, length: a.range.length), with: a.suggestion)
+                if after.filter({ $0 == "\"" }).count % 2 != 0 || after.filter({ $0 == "“" }).count != after.filter({ $0 == "”" }).count { k += 1; continue }
+            }
+            out.append(a)
+            k += 1
+        }
+        return out
     }
 
     static func plainQuotes(_ s: String) -> String {
@@ -693,6 +781,10 @@ enum Diff {
         while edgeRight() && hi < v.length && v.character(at: hi) != 10 { mid.append(v.character(at: hi)); hi += 1; if !space(mid.last!) { break } }
         // at a line start, the left can't be widened: take from the right
         while edgeLeft() && hi < v.length && v.character(at: hi) != 10 { mid.append(v.character(at: hi)); hi += 1; if !space(mid.last!) { break } }
+        // never part of a word: Messages and other Mac text boxes add a space when a paste starts or ends right
+        // against letters ("s," over the "s" of "always" came out "alway s,"). Take the whole word.
+        while lo > 0, let f = mid.first, isWordChar(f), isWordChar(v.character(at: lo - 1)) { lo -= 1; mid.insert(v.character(at: lo), at: 0) }
+        while hi < v.length, let l = mid.last, isWordChar(l), isWordChar(v.character(at: hi)) { mid.append(v.character(at: hi)); hi += 1 }
         return (NSRange(location: lo, length: hi - lo), String(utf16CodeUnits: mid, count: mid.count))
     }
 
