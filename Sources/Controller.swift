@@ -150,11 +150,13 @@ final class Controller: NSObject, NSMenuDelegate {
     /// True while restarting for an update would get in the way, so the update waits for a quiet moment:
     /// the menu or a dialog (a key, a shortcut) is open, a key is being checked, a fix or tidy-up is going in
     /// (the clipboard holds the fix until it's put back), the text box changed in the last minute (you're typing,
-    /// or a fix just went in), a card is open, or a translation or read aloud is running.
+    /// or a fix just went in), a card is open, a translation or read aloud is running, or a rewrite is running,
+    /// going in or showing its notice (its paste holds the clipboard too).
     var busyForUpdate: Bool {
         menuOpen || NSApp.modalWindow != nil || checkingKey || editing
             || Date().timeIntervalSince(lastChange) < 60 || Date().timeIntervalSince(lastOwnEdit) < 60
             || card.isVisible || dotCardOpen || translator.busy || translator.visible || speaker.isReading
+            || promptRewriter.visible || communicationRewriter.visible
     }
 
     var clickMonitor: Any?
@@ -1996,11 +1998,12 @@ final class Controller: NSObject, NSMenuDelegate {
             DispatchQueue.main.async { self.readAloud(anchor: NSEvent.mouseLocation) }
             return true
         }
-        if Action.rewritePrompt.shortcut?.matches(e) == true {
+        // like Fix all and Tidy up, only in a watched box, so Command-3 and Command-4 still switch Chrome tabs elsewhere
+        if Action.rewritePrompt.shortcut?.matches(e) == true && running && element != nil {
             DispatchQueue.main.async { self.rewriteSelection(forPeople: false, anchor: NSEvent.mouseLocation) }
             return true
         }
-        if Action.clarifyMessage.shortcut?.matches(e) == true {
+        if Action.clarifyMessage.shortcut?.matches(e) == true && running && element != nil {
             DispatchQueue.main.async { self.rewriteSelection(forPeople: true, anchor: NSEvent.mouseLocation) }
             return true
         }
