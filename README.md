@@ -8,7 +8,8 @@ A Mac menu bar app for Sttark that uses Claude to check your writing as you type
 - **Your words and names.** Add jargon to your dictionary so it's never flagged, and save names like Sttark with their capital so the app always writes them that way. Web and email addresses are left alone.
 - **Translate to Chinese**, with an English check of what the Chinese says.
 - **Read aloud**, in a natural voice, at the speed you pick.
-- **Shortcuts** you can change for Fix all, Tidy up, read aloud and translate.
+- **Rewrite a selection** as a clearer message for people (Command-3) or as a prompt for an AI (Command-4).
+- **Shortcuts** you can change for Fix all, Tidy up, both rewrites, read aloud and translate.
 - **Updates itself** within an hour of a new version being released, with no click. Your settings stay as they are.
 
 ![The corner dot, the card for a misspelled word, and the dot's card with Fix all, Tidy up and a preview of the tidied message](screenshot.png)
@@ -37,6 +38,7 @@ It restarts only when it can't get in your way. It waits while:
 - the text box you're in changed in the last minute: you're typing, or a fix just went in
 - a fix card or the dot's card is open
 - a translation or read aloud is running, or the translation card is showing
+- a rewrite is running or going in, or its notice is showing
 
 It tries again every minute until none of these is true.
 
@@ -96,9 +98,9 @@ The three you'll use most sit under your left hand: Command-` reads aloud, Comma
 
 ![Three rendered left-hand shortcut positions on a Mac keyboard: middle finger braced against the left edge, thumb on Command, and index finger on backtick, 1, or 2](docs/shortcuts.webp)
 
-Change the read aloud, Fix all, Tidy up and translate shortcuts under **Shortcuts** in the menu. Click one, press the new keys, and click **Save**. A shortcut needs at least one of Command, Control or Option. **No shortcut** turns one off. Translate has no shortcut until you set one.
+Change the read aloud, Fix all, Tidy up, rewrite and translate shortcuts under **Shortcuts** in the menu. Click one, press the new keys, and click **Save**. A shortcut needs at least one of Command, Control or Option. **No shortcut** turns one off. Translate has no shortcut until you set one.
 
-Fix all and Tidy up only take over their keys while you're in a text box the app is checking, so a key like Command-1 still switches Chrome tabs everywhere else. Two keys to know about:
+Fix all, Tidy up and the two rewrites only take over their keys while you're in a text box the app is checking, so a key like Command-1 or Command-3 still switches Chrome tabs everywhere else. Two keys to know about:
 - **Command-Esc** can't be used: macOS opens the Game Overlay with it before any app sees it (System Settings > Keyboard > Keyboard Shortcuts > Game Controllers turns that off).
 - **Option-`** normally starts an accent like à. Used as a shortcut, it can't type accents in the boxes the app checks.
 
@@ -109,6 +111,7 @@ The menu bar icon (the Sttark S and a text cursor) has:
 - Pause for 1 hour
 - Read selection aloud, and its reading speed
 - Translate selection to Chinese
+- Rewrite selection as AI prompt, and for people
 - Fix all and Tidy up
 - Shortcuts
 - Model choice
@@ -134,6 +137,21 @@ The text goes to Anthropic and nowhere else, except text you have read aloud, wh
 - **Command-` no longer switches windows.** Read aloud uses it. Change it under Shortcuts if you want it back.
 - **A shortcut won't record.** macOS keeps some keys for itself before any app sees them, like Command-Esc (see Shortcuts). Pick another.
 - **Red dotted underlines that aren't from Sttark Grammar.** Chrome and the Claude app have their own spell checkers. Chrome's is under Settings > Languages > Spell check.
+
+## Rewrite selected text
+
+Both actions rewrite your selection using your existing Anthropic key and the model selected in the menu. They preserve supplied facts and intent rather than answering or carrying out the selected text's instructions. Usage counts toward today's total.
+
+| Default shortcut | Menu action | Purpose |
+| --- | --- | --- |
+| **Command-3** | **Rewrite selection for people** | Improve wording, grammar, flow, and presentation for human readers. Preserve tone, uncertainty, and commitments without adding promises or requirements. |
+| **Command-4** | **Rewrite selection as AI prompt** | Turn the draft into clear AI instructions. Make the outcome explicit and organize supplied context and constraints without inventing facts or requirements. |
+
+Select text, then use the shortcut or menu action. Change or disable either shortcut under **Shortcuts**. Like Fix all and Tidy up, the shortcuts only take over their keys while you're in a text box the app is checking, so Command-3 and Command-4 still switch Chrome tabs everywhere else. The menu actions work in any app.
+
+When the original selection is still available, the rewrite replaces it in one paste. A compact **Undo** notice lasts 10 seconds; later typing or clicks elsewhere dismiss it to protect subsequent edits. You can also use the host app's normal Command-Z.
+
+Both commands edit directly, including in editors that only expose selection through Copy. Neither opens a full result window. If the selection has changed, you switched apps, or replacement cannot be completed, the rewrite is copied and a compact notice offers Command-V; the app does not overwrite unrelated text. Starting either action cancels the other; Escape or Cancel cancels pending work. Selections over 20,000 characters are rejected rather than truncated.
 
 ## Uninstall
 
@@ -163,6 +181,10 @@ git clone https://github.com/Sttark/sttark-grammar.git ~/sttark-grammar
 ```
 
 This builds the app into `~/Applications` and opens it. Without the Sttark signing certificate the build is signed ad hoc, so Accessibility has to be turned on again after each build.
+
+### Offline regression checks
+
+Run `./Tests/run.sh` with Apple's command line tools installed. The checks use mocked Anthropic responses and cover both rewrite actions, shortcut settings, cancellation, clipboard-only selection handling, and Undo protection. They make no live API calls.
 
 ### Releases
 
