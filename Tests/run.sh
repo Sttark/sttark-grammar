@@ -6,7 +6,7 @@ TEST_BUILD=$(mktemp -d "${TMPDIR:-/tmp}/sttark-rewrite-tests.XXXXXX")
 trap 'rm -rf "$TEST_BUILD"' EXIT
 sources=(Sources/*.swift)
 sources=(${sources:#Sources/main.swift})
-for suite in Rewrites Undo; do
+for suite in Models Rewrites Undo; do
   swiftc -swift-version 5 "${sources[@]}" "Tests/$suite/main.swift" -o "$TEST_BUILD/$suite"
   "$TEST_BUILD/$suite"
 done

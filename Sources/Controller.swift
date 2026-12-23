@@ -127,8 +127,12 @@ final class Controller: NSObject, NSMenuDelegate {
         set { defaults.set(newValue, forKey: "pausedUntil") }
     }
     var model: Model {
-        get { Model(rawValue: defaults.string(forKey: "model") ?? "") ?? .haiku }
-        set { defaults.set(newValue.rawValue, forKey: "model") }
+        get { Model.toUse(picked: defaults.string(forKey: "model").flatMap(Model.init),
+                          newestThen: defaults.string(forKey: "modelNewestThen").flatMap(Model.init)) }
+        set {
+            defaults.set(newValue.rawValue, forKey: "model")
+            defaults.set(Model.newest(sonnet: newValue.isSonnet)?.rawValue, forKey: "modelNewestThen")
+        }
     }
     var skipped: Set<String> {
         get { Set(defaults.stringArray(forKey: "skipped") ?? ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",

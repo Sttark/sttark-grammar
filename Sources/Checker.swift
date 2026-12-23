@@ -52,15 +52,36 @@ struct Model: RawRepresentable, Hashable {
         self.rawValue = rawValue
     }
 
-    static let haiku = Model(rawValue: "claude-haiku-4-5")!   // the default until Haiku 5.5 tidies up as well
-    static let sonnet = Model(rawValue: "claude-sonnet-5-5")!
-    /// Shown until the first list arrives from the API, and if it can't be reached.
-    static var available: [Model] = ["claude-haiku-5-5", "claude-haiku-4-5", "claude-sonnet-5-5", "claude-sonnet-5"].compactMap(Model.init)
+    /// Takes over when another model's safety check declines a message.
+    static let haiku = Model(rawValue: "claude-haiku-4-5")!
+    /// The last list from the API, or this one until the first list arrives.
+    static var available: [Model] = UserDefaults.standard.stringArray(forKey: "models")?.compactMap(Model.init)
+        ?? ["claude-haiku-5-5", "claude-haiku-4-5", "claude-sonnet-5-6", "claude-sonnet-5-5"].compactMap(Model.init) {
+        didSet { UserDefaults.standard.set(available.map(\.rawValue), forKey: "models") }
+    }
+
+    static func newest(sonnet: Bool, in list: [Model] = available) -> Model? {
+        list.filter { $0.isSonnet == sonnet }.max { $1.isNewer(than: $0) }
+    }
+
+    /// The model to use: the newest Sonnet until the user picks one, then their pick, until a newer model of the
+    /// same kind comes out. `newestThen` is the newest of that kind when they picked, so an older model picked
+    /// on purpose stays until the next release. A pick saved without it moves to the newest.
+    static func toUse(picked: Model?, newestThen: Model?, in list: [Model] = available) -> Model {
+        guard let picked else { return newest(sonnet: true, in: list) ?? Model(rawValue: "claude-sonnet-5-6")! }
+        guard let now = newest(sonnet: picked.isSonnet, in: list) else { return picked }
+        if let newestThen, !now.isNewer(than: newestThen) { return picked }
+        return now.isNewer(than: picked) ? now : picked
+    }
 
     var isSonnet: Bool { rawValue.hasPrefix("claude-sonnet-") }
     /// "5.5" from "claude-haiku-5-5"; a date on the end (older ids) is left off.
     var version: String { rawValue.split(separator: "-").dropFirst(2).filter { $0.count < 8 }.joined(separator: ".") }
-    var number: Double { Double(version) ?? 0 }
+    func isNewer(than other: Model) -> Bool { version.compare(other.version, options: .numeric) == .orderedDescending }
+    /// The next older model of the same kind.
+    var older: Model? {
+        Model.available.filter { $0.isSonnet == isSonnet && isNewer(than: $0) }.max { $1.isNewer(than: $0) }
+    }
     var label: String { "\(isSonnet ? "Sonnet" : "Haiku") \(version)\(isSonnet ? " (slower, smarter)" : " (fast)")" }
 
     /// Dollars per million tokens, input and output, for the cost in the menu.
@@ -74,13 +95,17 @@ struct Model: RawRepresentable, Hashable {
         }
     }
 
-    /// Fast, thinking-free requests. Each generation takes this differently: Sonnet 5.5 refuses
-    /// "disabled" and uses "between_tools" instead; Haiku 5.5 and Sonnet 5 take "disabled" at low effort;
-    /// Haiku 4.5 doesn't think unless asked and has no effort setting.
+    /// The least thinking each model allows. Sonnet 5.5 takes "between_tools"; Haiku 5.5 and Sonnet 5 take
+    /// "disabled"; Haiku 4.5 doesn't think unless asked and has no effort setting. Sonnet 5.6 refuses to turn
+    /// thinking off, so it and every later model just get low effort.
     func settings(_ body: inout [String: Any], _ outputConfig: inout [String: Any]) {
         if rawValue.hasPrefix("claude-haiku-4") { return }
         outputConfig["effort"] = "low"
-        body["thinking"] = ["type": isSonnet && number >= 5.5 ? "between_tools" : "disabled"]
+        switch rawValue {
+        case "claude-sonnet-5-5": body["thinking"] = ["type": "between_tools"]
+        case "claude-haiku-5-5", "claude-sonnet-5", "claude-sonnet-4-6": body["thinking"] = ["type": "disabled"]
+        default: break
+        }
     }
 
     /// The newest two Haiku and newest two Sonnet models from the API's list, newest first within each.
@@ -95,10 +120,11 @@ struct Model: RawRepresentable, Hashable {
             let parts = id.split(separator: "-")
             return parts.last.map { $0.count == 8 && Int($0) != nil } == true ? parts.dropLast().joined(separator: "-") : id
         }
-        let models = ids.compactMap(Model.init)
-        let pick = { (sonnet: Bool) in Array(models.filter { $0.isSonnet == sonnet }.sorted { $0.number > $1.number }.prefix(2)) }
-        let fresh = pick(false) + pick(true)
-        if fresh.count >= 2 { await MainActor.run { available = fresh } }
+        // numbered releases only, so a preview or special version never becomes everyone's model
+        let models = ids.compactMap(Model.init).filter { $0.version.range(of: #"^\d+(\.\d+)?$"#, options: .regularExpression) != nil }
+        let pick = { (sonnet: Bool) in Array(models.filter { $0.isSonnet == sonnet }.sorted { $0.isNewer(than: $1) }.prefix(2)) }
+        let (haikus, sonnets) = (pick(false), pick(true))
+        if !haikus.isEmpty && !sonnets.isEmpty { await MainActor.run { available = haikus + sonnets } }
     }
 }
 
@@ -466,16 +492,16 @@ enum Checker {
     }
 
     /// One request to Claude with a JSON reply. Returns the reply and the tokens used.
-    static func ask(system: String, schema: [String: Any], text: String, model: Model) async throws -> ([String: Any], Int, Int) {
+    static func ask(system: String, schema: [String: Any], text: String, model: Model, plain: Bool = false) async throws -> ([String: Any], Int, Int) {
         guard let key = apiKey else { throw CheckError.noKey }
         var outputConfig: [String: Any] = ["format": ["type": "json_schema", "schema": schema]]
         var body: [String: Any] = [
             "model": model.rawValue,
-            "max_tokens": 8000,
+            "max_tokens": 16000,
             "system": system,
             "messages": [["role": "user", "content": "<text>\n\(text)\n</text>"]],
         ]
-        model.settings(&body, &outputConfig)
+        if !plain { model.settings(&body, &outputConfig) }
         body["output_config"] = outputConfig
 
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
@@ -491,6 +517,18 @@ enum Checker {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             let msg = ((json["error"] as? [String: Any])?["message"] as? String) ?? String(data: data, encoding: .utf8) ?? ""
+            // People move to a new model by themselves, so one that refuses this app's requests can't stop the
+            // checks: ask again without the settings, then ask the model before it.
+            if (status == 400 || status == 404) && !msg.contains("credit balance") {
+                if !plain {
+                    note("\(model.rawValue) refused a request (\(status): \(msg.prefix(200))); asking without settings")
+                    return try await ask(system: system, schema: schema, text: text, model: model, plain: true)
+                }
+                if let older = model.older {
+                    note("\(model.rawValue) refused again (\(status): \(msg.prefix(200))); asking \(older.rawValue)")
+                    return try await ask(system: system, schema: schema, text: text, model: older)
+                }
+            }
             throw CheckError.http(status, String(msg.prefix(200)))
         }
         // A safety check now and then declines a harmless message (a supplier request for CAD files, 10/16).
