@@ -114,7 +114,7 @@ The menu bar icon (the Sttark S and a text cursor) has:
 - Rewrite selection as AI prompt, and for people
 - Fix all and Tidy up
 - Shortcuts
-- Model choice
+- Model choice: the newest Sonnet unless you pick another. When a newer version of the kind you picked (Sonnet or Haiku) comes out, the app moves to it by itself. To stay on an older version, pick it again; it stays until the next release
 - Today's checks and cost
 - My dictionary
 - Change API key, and the OpenAI key once you've added one
@@ -124,7 +124,7 @@ Terminal, iTerm2, Ghostty, Warp, 1Password and Keychain Access are skipped from 
 
 ## Cost and privacy
 
-Each paragraph you write is sent to Claude through Anthropic's API, billed to your API key. A longer message is also sent whole for the tidy-up check. With the default model (Claude Haiku 4.5), one check costs about $0.003. A heavy day of typing comes to around 30 to 50 cents. The menu shows today's total.
+Each paragraph you write is sent to Claude through Anthropic's API, billed to your API key. A longer message is also sent whole for the tidy-up check. With the default model (the newest Sonnet), one check costs from about $0.003 for a clean paragraph to $0.009 for one full of mistakes. A heavy day of typing comes to around 60 cents to $1. Haiku 5.5 costs less than a tenth of that. The menu shows today's total.
 
 The text goes to Anthropic and nowhere else, except text you have read aloud, which goes to OpenAI. The app keeps no copy of it on disk. Results are remembered in memory until the app quits, so unchanged paragraphs aren't sent twice. (The optional log file under Debugging is the one exception, and it's off unless you turn it on.)
 
@@ -169,7 +169,9 @@ curl -fsSL https://raw.githubusercontent.com/Sttark/sttark-grammar/main/uninstal
 4. Fixes go in through the Accessibility API. Fix all makes one change per line. Apps that ignore it get the fix pasted over a selection, and the clipboard is restored afterward. A fix replaces only the part that changes and never starts or ends with a space, since some boxes (Asana) drop those from a paste. Chrome-based apps count lines differently in their cursor positions than in the text they hand over (list items, blank lines), so the app reads the box's own text, lines the two up, and checks the flagged word is at that spot before replacing it. A word at the end of a line is selected all but its last letter, then Shift-Right, so the selection can't take the line break with it. If the word can't be selected, the fix is skipped instead of pasted.
 5. A tidy-up selects the whole message (Command-A) and pastes once, with a formatted copy for rich boxes and a plain copy for plain ones. If the box already spaces its paragraphs, measured on screen, it gets no empty lines.
 
-On a test paragraph with 12 mistakes, Haiku 4.5 caught 11 or 12 in about 3 s. Sonnet 5 (in the menu) took about 4.5 s, cost twice as much, and caught 8 to 11.
+On a test paragraph full of mistakes, five runs each, Sonnet 5.6 made the same 15 fixes every time in 4 to 5 s. Haiku 5.5 made 13 or 14 in about 3.3 s.
+
+If a new model refuses the app's requests, the app asks again with no special settings, then asks the version before it, so a release can't stop the checks.
 
 ### Building it yourself
 
