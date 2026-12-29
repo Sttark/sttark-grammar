@@ -170,7 +170,9 @@ final class Controller: NSObject, NSMenuDelegate {
             rewriter.used = { [weak self] input, output, model in
                 self?.recordUsage(CheckResult(issues: [], inputTokens: input, outputTokens: output), model: model)
             }
+            rewriter.pictures = pictureAccess
         }
+        translator.pictures = pictureAccess
         // a click in another app (anywhere but the dot and its card) closes the dot's card
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.dotCardOpen else { return }
@@ -1632,15 +1634,17 @@ final class Controller: NSObject, NSMenuDelegate {
     /// Tidy up around pictures: each tidied piece goes over its run of text, the last one first so the places of
     /// the ones above don't move. The pictures are never selected. If a run can't be selected exactly, it stops
     /// there; what's already pasted stays, and Command-Z takes it back.
-    func applyTidyAroundPictures(_ el: AXUIElement, _ pieces: [Tidy], runs: [NSRange], blankLines: Bool) {
+    /// Translate and the rewrites go in the same way, as plain text (not `formatted`).
+    func applyTidyAroundPictures(_ el: AXUIElement, _ pieces: [Tidy], runs: [NSRange], blankLines: Bool, formatted: Bool = true, done: ((Bool) -> Void)? = nil) {
         func finish(_ ok: Bool, _ why: String) {
             refresh(el)
             lastChange = Date()
             lastOwnEdit = Date()
             editing = false
             note(ok ? "tidy up done around \(runs.count - 1) picture\(runs.count == 2 ? "" : "s")" : "tidy up stopped: \(why)")
-            if ok { watchAfterTidy(el) }
+            if ok && formatted { watchAfterTidy(el) }
             updateStatus()
+            done?(ok)
         }
         // a run that's empty (a picture at the very start) can't take new text
         if let i = runs.indices.first(where: { runs[$0].length == 0 && !pieces[$0].lines.isEmpty }) {
@@ -1663,13 +1667,13 @@ final class Controller: NSObject, NSMenuDelegate {
                 guard ok else { return finish(false, "couldn't select piece \(i + 1)") }
                 let before = AX.string(el, kAXValueAttribute)
                 let want = piece.lines[0].text.split(separator: " ").prefix(4).joined(separator: " ").lowercased()
-                self.paste(piece.plain(blankLines: blank), html: piece.html(blankLines: blank)) {
+                self.paste(piece.plain(blankLines: blank), html: formatted ? piece.html(blankLines: blank) : nil) {
                     Self.wait(until: { let v = AX.string(el, kAXValueAttribute) ?? ""; return v != before && v.lowercased().contains(want) }, tries: 100) { landed in
                         guard landed else { return finish(false, "piece \(i + 1) didn't show") }
                         self.refresh(el)
                         // the first piece shows whether this box spaces its own paragraphs: if an empty line now
                         // takes more than two lines, undo it and paste the rest without empty lines
-                        if blank, let gap = self.blankLineGap(el, piece), gap > 1.8 {
+                        if formatted, blank, let gap = self.blankLineGap(el, piece), gap > 1.8 {
                             note("tidy: a blank line here is \(String(format: "%.1f", gap)) lines tall; pasting again without them")
                             self.pIsSpaced.insert(self.appID)
                             blank = false
@@ -1727,18 +1731,22 @@ final class Controller: NSObject, NSMenuDelegate {
 
     /// The message as you see it, blank lines included. Chrome-based apps leave blank lines out of the text
     /// they hand over, but their own count has one break per blank line and none for a plain line break.
-    func displayText(_ el: AXUIElement) -> String {
-        guard let box = AX.boxText(el, upTo: value.length) else { return value as String }
+    /// Only the part in `range`, when it's given.
+    func displayText(_ el: AXUIElement, in range: NSRange? = nil) -> String {
+        let range = range ?? NSRange(location: 0, length: value.length)
+        let asGiven = value.substring(with: range)
+        guard let box = AX.boxText(el, upTo: value.length) else { return asGiven }
         let b = box as NSString
-        if b.isEqual(to: value as String) { return value as String }
+        if b.isEqual(to: value as String) { return asGiven }
         var out: [unichar] = [], i = 0, j = 0
-        while i < value.length {
+        while i < range.upperBound {
+            if i == range.location { out = [] }
             let c = value.character(at: i)
             if j < b.length && c == b.character(at: j) { out += c == 10 ? [10, 10] : [c]; i += 1; j += 1 }
             else if c == 10 { out.append(10); i += 1 }
             else if j < b.length && b.character(at: j) == 10 { out.append(10); j += 1 }
             else if j < b.length && b.character(at: j) == 0xFFFC { j += 1 }        // a picture
-            else { return value as String }
+            else { return asGiven }
         }
         return String(utf16CodeUnits: out, count: out.count)
     }
@@ -1901,7 +1909,12 @@ final class Controller: NSObject, NSMenuDelegate {
         }
     }
 
-    static func key(_ code: CGKeyCode, _ flags: CGEventFlags) {
+    /// Tests set this, so no key press reaches the app in front.
+    static var pressKey: (CGKeyCode, CGEventFlags) -> Void = postKey
+
+    static func key(_ code: CGKeyCode, _ flags: CGEventFlags) { pressKey(code, flags) }
+
+    static func postKey(_ code: CGKeyCode, _ flags: CGEventFlags) {
         let src = CGEventSource(stateID: .combinedSessionState)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down)
@@ -1927,12 +1940,7 @@ final class Controller: NSObject, NSMenuDelegate {
         pb.clearContents()
         pb.setString(s, forType: .string)
         if let html { pb.setString("<meta charset=\"utf-8\">" + html, forType: .html) }
-        let src = CGEventSource(stateID: .combinedSessionState)
-        for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: down)   // V
-            e?.flags = .maskCommand
-            e?.post(tap: .cghidEventTap)
-        }
+        Self.key(9, .maskCommand)                                  // Command-V
         // put the clipboard back once the paste has landed (the box changed), or after half a second
         let before = element.flatMap { AX.string($0, kAXValueAttribute) }
         Self.wait(until: { self.element.flatMap { AX.string($0, kAXValueAttribute) } != before }) { _ in

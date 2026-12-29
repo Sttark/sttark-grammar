@@ -12,6 +12,7 @@ final class Translator: NSObject {
     var clickMonitor: Any?
     var busy = false
     var visible: Bool { panel.isVisible }
+    var pictures = PictureAccess()
 
     static let system = """
     Translate the user's text into Simplified Chinese, the way a native speaker would write it in a business message. Keep names, model numbers, file types and numbers as they are. Keep line breaks.
@@ -36,14 +37,17 @@ final class Translator: NSObject {
     @objc(translateToChinese:userData:error:)
     func translateToChinese(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>?) {
         guard let text = pboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
-        run(text, editable: selectionIs(text), anchor: NSEvent.mouseLocation)
+        // the service's text leaves out where the pictures are; the box's own selection has them
+        let all = PictureSelection.letters(text)
+        let around = pictures.find().flatMap { p in p.texts.allSatisfy { all.contains(PictureSelection.letters($0)) || $0.isEmpty } ? p : nil }
+        run(text, editable: selectionIs(text), anchor: NSEvent.mouseLocation, around: around)
     }
 
     /// Menu bar > Translate selection to Chinese. Works in apps without the right-click item, like the Claude app.
     func translateSelection(anchor: CGPoint) {
         if let el = AX.focused(), AX.pid(el) != getpid(),
            let sel = AX.string(el, kAXSelectedTextAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !sel.isEmpty {
-            run(sel, editable: isEditable(el), anchor: anchor)
+            run(sel, editable: isEditable(el), anchor: anchor, around: pictures.find())
             return
         }
         // the app won't say what's selected: copy it
@@ -73,30 +77,35 @@ final class Translator: NSObject {
         return AX.string(el, kAXSelectedTextAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) == text
     }
 
-    /// Translate, copy the result, and swap it in for the selection when the selection can be edited.
-    func run(_ text: String, editable: Bool, anchor: CGPoint) {
-        original = text
+    /// Translate, copy the result, and swap it in for the selection when the selection can be edited. With a
+    /// picture in the selection, only the text around it is swapped.
+    func run(_ selected: String, editable: Bool, anchor: CGPoint, around: PictureSelection? = nil) {
+        let text = around?.text ?? selected
         self.anchor = anchor
+        guard !text.isEmpty else { return show(.failed(title: "Nothing selected", "Select some text, then choose Translate again.")) }
+        original = text
         busy = true
         show(.working)
         Task {
             do {
-                let (zh, en) = try await Self.translate(String(text.prefix(20000)))
+                let (zh, en) = try await Self.translate(String(text.prefix(20000)), rule: around?.rule ?? "")
                 await MainActor.run {
                     self.busy = false
                     let toEnglish = Self.isMostlyChinese(text)
-                    self.result = toEnglish ? en : zh
+                    let reply = toEnglish ? en : zh
+                    self.result = around == nil ? reply : PictureSelection.withoutMarks(reply)
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(self.result, forType: .string)
-                    let check = toEnglish ? nil : en
-                    guard editable, self.selectionIs(text) else {
-                        self.show(.done(main: self.result, check: check, toEnglish: toEnglish, replaced: false))
-                        return
-                    }
-                    self.replaceSelection { ok in
+                    let check = toEnglish ? nil : around == nil ? en : PictureSelection.withoutMarks(en)
+                    let finish = { (ok: Bool) in
                         self.show(.done(main: self.result, check: check, toEnglish: toEnglish, replaced: ok))
                         if ok { self.closeSoon() }
                     }
+                    if let around { return self.pictures.replace(around, reply, finish) }
+                    guard editable, self.selectionIs(text) else {
+                        return finish(false)
+                    }
+                    self.replaceSelection(done: finish)
                 }
             } catch {
                 await MainActor.run { self.busy = false; self.show(.failed(title: "Translation failed", "\(error)")) }
@@ -108,10 +117,10 @@ final class Translator: NSObject {
     /// message ("stop_reason refusal"); then the next model gets it instead of the translation failing.
     static let models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
 
-    static func translate(_ text: String) async throws -> (String, String) {
+    static func translate(_ text: String, rule: String = "") async throws -> (String, String) {
         var refusals: [String] = []
         for m in models {
-            do { return try await translate(text, model: m) }
+            do { return try await translate(text, rule: rule, model: m) }
             catch Refused.by(let why) {
                 refusals.append("\(m): \(why)")
                 note("translate: \(m) declined (\(why)); trying the next model")
@@ -122,13 +131,13 @@ final class Translator: NSObject {
 
     enum Refused: Error { case by(String) }
 
-    static func translate(_ text: String, model: String) async throws -> (String, String) {
+    static func translate(_ text: String, rule: String, model: String) async throws -> (String, String) {
         guard let key = Checker.apiKey else { throw CheckError.noKey }
         var config: [String: Any] = ["format": ["type": "json_schema", "schema": schema]]
         var body: [String: Any] = [
             "model": model,
             "max_tokens": 16000,
-            "system": system,
+            "system": system + rule,
             "messages": [["role": "user", "content": text]],
         ]
         // each model's settings: Opus 5.5 always thinks (effort is the only dial); Sonnet 5.5 turns thinking off

@@ -1,0 +1,153 @@
+import AppKit
+
+/// A selection with a picture in it, for Translate and the two rewrites. A paste over it would take the picture
+/// out, so only the text around the pictures is replaced, the way Tidy up does it.
+struct PictureSelection {
+    let element: AXUIElement
+    let value: NSString             // the box's text when it was read
+    let selected: NSRange           // the selection, in the box's own positions
+    /// Every run of text around the box's pictures, cut to the selection: empty where nothing is selected. No runs
+    /// at all when the pictures couldn't be placed; then nothing may be pasted.
+    let runs: [NSRange]
+    let texts: [String]             // the text of each run, as you see it
+    let whole: String               // the selected text as the box gives it, without its pictures
+
+    /// The selected text, with a "[picture N]" line wherever pictures sit between two pieces of it.
+    var text: String {
+        let parts = texts.filter { !$0.isEmpty }
+        if parts.isEmpty { return whole }
+        return parts.enumerated().map { ($0 == 0 ? "" : "\n\n[picture \($0)]\n\n") + $1 }.joined()
+    }
+
+    /// Goes after the instructions when the text has "[picture N]" lines.
+    var rule: String {
+        texts.filter { !$0.isEmpty }.count < 2 ? "" : "\nA line like [picture 1] marks a picture in the text. Keep every one exactly as written, in English, on a line of its own, in the same order, with the same text before and after it. Never move text across a picture."
+    }
+
+    /// Claude's text cut at its "[picture N]" lines, one piece per run, or nil when they didn't all come back once,
+    /// in order, with text around each. Empty for a run that stays as it is.
+    func pieces(_ reply: String) -> [Tidy]? {
+        let filled = texts.indices.filter { !texts[$0].isEmpty }
+        guard !filled.isEmpty, let cut = Tidy(asWritten: reply).split(pictures: filled.count - 1),
+              cut.allSatisfy({ !$0.lines.isEmpty }) else { return nil }
+        var out = texts.map { _ in Tidy(asWritten: "") }
+        for (i, piece) in zip(filled, cut) where piece.plain() != Tidy(asWritten: texts[i]).plain() { out[i] = piece }
+        return out
+    }
+
+    /// The text without its "[picture N]" lines, for the clipboard and the card.
+    static func withoutMarks(_ s: String) -> String {
+        s.replacingOccurrences(of: #"(?m)^[ \t]*\[picture \d+\][ \t]*\n*"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Each run cut to the selection, without the spaces and line breaks at its ends.
+    static func cut(_ runs: [NSRange], to selection: NSRange, in value: NSString) -> [NSRange] {
+        let blank = { (i: Int) in Unicode.Scalar(value.character(at: i)).map(CharacterSet.whitespacesAndNewlines.contains) ?? false }
+        return runs.map { run in
+            let r = NSIntersectionRange(run, selection)
+            guard r.length > 0 else { return NSRange(location: run.location, length: 0) }
+            var a = r.location, z = r.upperBound
+            while a < z, blank(a) { a += 1 }
+            while z > a, blank(z - 1) { z -= 1 }
+            return NSRange(location: a, length: z - a)
+        }
+    }
+
+    /// Mac apps like TextEdit keep a picture in their text as one character (U+FFFC): the runs between them.
+    static func runsBetweenMarks(_ value: NSString) -> [NSRange] {
+        var runs: [NSRange] = [], from = 0
+        for i in 0..<value.length where value.character(at: i) == 0xFFFC {
+            runs.append(NSRange(location: from, length: i - from))
+            from = i + 1
+        }
+        return runs + [NSRange(location: from, length: value.length - from)]
+    }
+
+    static func letters(_ s: String) -> String { s.filter { !$0.isWhitespace && $0 != "\u{FFFC}" } }
+}
+
+/// How Translate and the rewrites reach the box's pictures; the controller fills it in.
+struct PictureAccess {
+    var find: () -> PictureSelection? = { nil }
+    var replace: (PictureSelection, String, @escaping (Bool) -> Void) -> Void = { _, _, done in done(false) }
+}
+
+extension Tidy {
+    /// Text line by line, just as written: list numbers and marks stay part of their lines.
+    init(asWritten text: String) {
+        var lines: [Line] = [], blank = false
+        for raw in text.components(separatedBy: "\n") {
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty { blank = !lines.isEmpty; continue }
+            lines.append(Line(text: t, marker: nil, blankBefore: blank))
+            blank = false
+        }
+        self.init(lines: lines, bold: [], summary: "")
+    }
+}
+
+extension Controller {
+    var pictureAccess: PictureAccess {
+        PictureAccess(find: { [weak self] in self?.picturesInSelection() },
+                      replace: { [weak self] p, reply, done in
+                          guard let self else { return done(false) }
+                          self.replaceAroundPictures(p, with: reply, done: done)
+                      })
+    }
+
+    /// The selection in the box you're in, when it has a picture in it. Nil when there's none, so the selection
+    /// can be replaced whole.
+    func picturesInSelection() -> PictureSelection? {
+        guard !editing, let el = AX.focused(), AX.pid(el) != getpid() || AX.testBox != nil, isTextBox(el),
+              let raw = AX.selectedRange(el), raw.length > 0 else { return nil }
+        // the box counts a picture as one character (U+FFFC)
+        let inside = AX.string(el, for: raw) ?? AX.string(el, kAXSelectedTextAttribute) ?? ""
+        guard inside.contains("\u{FFFC}") else { return nil }
+        watch(el)
+        let native = value.range(of: "\u{FFFC}").location != NSNotFound
+        guard let all = native ? PictureSelection.runsBetweenMarks(value) : pictureSplit(el)?.runs else { return nil }  // only emoji
+        let whole = inside.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let unplaced = PictureSelection(element: el, value: value, selected: raw, runs: [], texts: [], whole: whole)
+        guard !all.isEmpty, boxMap(el) != nil, let range = selection(el), range.upperBound <= value.length else {
+            note("pictures: couldn't place the ones in the selection in \(appName)")
+            return unplaced
+        }
+        let runs = PictureSelection.cut(all, to: range, in: value)
+        // everything selected has to be in a run: text in a quoted email below, say, isn't
+        guard PictureSelection.letters(value.substring(with: range)) == PictureSelection.letters(runs.map(value.substring(with:)).joined()) else {
+            note("pictures: the selection in \(appName) reaches past the text around its pictures")
+            return unplaced
+        }
+        return PictureSelection(element: el, value: value, selected: raw, runs: runs, texts: runs.map { displayText(el, in: $0) }, whole: whole)
+    }
+
+    /// Puts Claude's text over the selected text around the pictures. Nothing is pasted when the selection changed
+    /// or a picture's place got lost.
+    func replaceAroundPictures(_ p: PictureSelection, with reply: String, done: @escaping (Bool) -> Void) {
+        guard !editing, let el = AX.focused(), CFEqual(el, p.element), AX.selectedRange(el) == p.selected,
+              AX.string(el, kAXValueAttribute) == p.value as String else {
+            note("pictures: the selection changed; nothing pasted")
+            return done(false)
+        }
+        guard let pieces = p.pieces(reply) else {
+            note("pictures: Claude's copy lost or moved a picture; nothing pasted")
+            return done(false)
+        }
+        watch(el)
+        hideCard()
+        editing = true
+        let runs = zip(p.runs, pieces).map { $1.lines.isEmpty ? NSRange(location: $0.location, length: 0) : $0 }
+        applyTidyAroundPictures(el, pieces, runs: runs, blankLines: true, formatted: false, done: done)
+    }
+
+    /// Reads the box now, watched or not: the menu's actions also work in a skipped app or while paused.
+    private func watch(_ el: AXUIElement) {
+        if element.map({ !CFEqual($0, el) }) ?? true {
+            element = el
+            issues = []
+            boxMapFor = nil
+        }
+        refresh(el)
+    }
+}

@@ -15,7 +15,11 @@ enum AX {
         attr(el, name) as? String
     }
 
+    /// Tests set this to a text box of their own; it's then the one with focus.
+    static var testBox: AXUIElement?
+
     static func focused() -> AXUIElement? {
+        if let testBox { return testBox }
         // test hook: with CG_DEBUG set, /tmp/cg-follow holds a process id and a class name a test put on a box
         // (in the Chrome window named Claude), or just a process id for that app's own focused box, and that box is watched as if it had focus, so a test can type
         // into a window behind the one you're using
