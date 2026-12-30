@@ -67,6 +67,8 @@ func spin(_ seconds: Double = 8, until ok: () -> Bool) {
     while !ok() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
 }
 
+// a locked Mac answers every Accessibility question with the app itself
+check((CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] == nil || getenv("PICTURES_WHILE_LOCKED") != nil, "this test can't read its text box while the Mac is locked; unlock it and run it again")
 func textArea(_ e: AXUIElement) -> AXUIElement? {
     if AX.string(e, kAXRoleAttribute) == "AXTextArea" { return e }
     for c in AX.children(e) { if let hit = textArea(c) { return hit } }
@@ -107,7 +109,7 @@ func translate() -> Bool {
     check(replaced != nil, "no answer")
     return replaced!
 }
-let chinese = ["Please check this part.": "请检查这个零件。", "The hole is too small.": "孔太小了。", "Thanks": "谢谢"]
+let chinese = ["Please check this part.": "请检查这个零件。", "The hole is too small.": "孔太小了。", "Thanks": "谢谢", "OK": "好的"]
 let toChinese = { (s: String) in chinese.reduce(s) { $0.replacingOccurrences(of: $1.key, with: $1.value) } }
 
 MockAnthropic.reply = toChinese
@@ -171,7 +173,8 @@ print("PASS a selection with no picture goes the usual way")
 /// pictures and line breaks, but count a blank line as one. The selected text has each picture as U+FFFC, and so does
 /// the selection's length, so its range ends too far. A picture at the very end of the box is left out of the selected
 /// text, though a paste takes it. A position beside a picture is on both sides of it: a selection that starts there
-/// takes the picture in, and so does one that ends at the end of the box's text.
+/// takes the picture in, and so does one that ends at the end of the box's text. A selection that ends at the end of a
+/// line goes on to the start of the next one, so a paste takes the line break too.
 final class ChromeBox: NSView {
     var all: NSString { box.string as NSString }
     var shown: String { box.string.replacingOccurrences(of: mark, with: "").split(separator: "\n").joined(separator: "\n") }
@@ -210,10 +213,14 @@ final class ChromeBox: NSView {
     override func setAccessibilitySelectedTextRange(_ r: NSRange) {
         let count = counted.count
         guard r.upperBound <= count else { return }
-        let (first, last) = places(r.location)
-        let picture = all.range(of: mark, range: NSRange(location: first, length: last - first)).location
-        let a = picture == NSNotFound ? last : picture
-        let z = r.length == 0 ? a : r.upperBound == count ? all.length : places(r.upperBound).0
+        /// The last place a position can be, but not past a picture.
+        func place(_ p: Int) -> Int {
+            let (first, last) = places(p)
+            let picture = all.range(of: mark, range: NSRange(location: first, length: last - first)).location
+            return picture == NSNotFound ? last : picture
+        }
+        let a = place(r.location)
+        let z = r.length == 0 ? a : r.upperBound == count ? all.length : place(r.upperBound)
         box.setSelectedRange(NSRange(location: a, length: max(0, z - a)))
     }
     var parts: [NSAccessibilityElement] = []        // kept, or they're gone before they're read
@@ -268,6 +275,32 @@ chromeCase("text between pictures and one at the end", "\(one)\n#\n\(two)\n#", "
 fill("\(one)\n#\n\(two)\nThanks", select: NSRange(location: 7, length: 5))
 check(controller.picturesInSelection() == nil, "a few words away from the picture counted as having it")
 print("PASS Chrome: a selection away from the pictures goes the usual way")
+
+chromeCase("two letters between pictures", "\(one)\n#\nOK\n#\nThanks", "请检查这个零件。\n#\n好的\n#\n谢谢")
+
+// Tidy up, with its answer put in as if Claude's check had come back
+func offer(_ given: String, _ tidied: String) {
+    fill(given)
+    controller.element = AX.testBox
+    controller.value = chrome.shown as NSString
+    controller.issues = []
+    controller.boxMapFor = nil
+    controller.tidyCache[chrome.shown] = Tidy(tidied, summary: "")
+    controller.tidyChecked.insert(chrome.shown)
+}
+offer("\(one)\n#", "Please check this part today.\n\n[picture 1]")
+controller.applyTidy()
+spin { !controller.editing }
+check(box.string == "Please check this part today.\n\(mark)" && pictures().count == 1, "Tidy up: box has \(box.string.debugDescription)")
+print("PASS Chrome: Tidy up keeps a picture at the end")
+for (given, tidied) in [("\(two)\n#\n#", "The hole is small.\n\n[picture 1]"), (two, "The hole is small.\n\n[picture 1]"), ("\(two)\n#", "The hole is small.")] {
+    offer(given, tidied)
+    let was = box.string
+    controller.applyTidy()
+    check(!controller.editing && box.string == was, "Tidy up pasted an answer for other pictures")
+    check(controller.tidy == nil && !controller.tidyChecked.contains(chrome.shown), "Tidy up won't check the message again")
+}
+print("PASS Tidy up checks again when the pictures changed but the text didn't")
 
 let indented = "Steps:\n- One\n    - Deeper"
 check(Tidy(asWritten: indented).plain() == indented, "indents lost: \(Tidy(asWritten: indented).plain().debugDescription)")

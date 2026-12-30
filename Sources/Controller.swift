@@ -948,6 +948,7 @@ final class Controller: NSObject, NSMenuDelegate {
     func showDotCard(pinned: Bool) {
         if dotCardOpen { dotPinned = dotPinned || pinned; return }
         hideCard()
+        if let el = element, let t = tidy, !editing { dropIfPicturesChanged(el, t) }
         let checking = isChecking
         let rich = element.map { !AX.children($0).isEmpty } ?? false
         let layout: DotCardView.Layout = tidy != nil ? .offer : tagSkipped.contains(value as String) ? .tagged : pictureSkipped.contains(value as String) ? .picture : !tidyEligible ? .short : tidyChecking ? .checking : .fine
@@ -1298,8 +1299,23 @@ final class Controller: NSObject, NSMenuDelegate {
         return "…\(ctx)[\(String(x[p..<(x.count - s)]))] -> [\(String(y[p..<(y.count - s)]))]".debugDescription
     }
 
+    /// A tidy-up is kept by the message's text, which doesn't show its pictures. With a picture added or taken out
+    /// since, it no longer fits: drop it, so the message is checked again with the pictures it has now.
+    @discardableResult
+    func dropIfPicturesChanged(_ el: AXUIElement, _ t: Tidy) -> Bool {
+        let pics = pictureSplit(el)
+        if let pics, pics.runs.isEmpty { return false }             // couldn't be placed: applyTidy says so
+        guard t.split(pictures: pics.map { $0.runs.count - 1 } ?? 0) == nil, value.range(of: "[picture ").location == NSNotFound else { return false }
+        note("tidy: the pictures in \(appName) changed since the check; checking again")
+        tidyCache[value as String] = nil
+        tidyWithFixes = nil
+        tidyChecked.remove(value as String)
+        updateStatus()
+        return true
+    }
+
     func applyTidy() {
-        guard let el = element, let t = tidy, !editing else { return }
+        guard let el = element, let t = tidy, !editing, !dropIfPicturesChanged(el, t) else { return }
         tidyWanted = t.plain(blankLines: false)
         // pictures stay where they are: only the text around them is replaced
         if let pics = pictureSplit(el) {
@@ -1650,23 +1666,29 @@ final class Controller: NSObject, NSMenuDelegate {
         if let i = runs.indices.first(where: { runs[$0].length == 0 && !pieces[$0].lines.isEmpty }) {
             return finish(false, "there's text to put where piece \(i + 1) has none")
         }
-        let order = runs.indices.filter { runs[$0].length > 0 }.reversed().map { $0 }
+        // A selection that starts right after a picture takes the picture too (the two share a position), and the
+        // paste would delete it. So text after a picture is selected from its second letter, and the one letter left
+        // in front is deleted after the paste. The end is the same: Chrome puts it at the start of what comes next, so
+        // the paste takes the line break too, or a picture at the end of the box, which Chrome doesn't even report as
+        // selected. So with anything after a piece, its last letter waits too. Nil when it's too short for that.
+        func lettersLeft(_ i: Int) -> (head: Int, tail: Int)? {
+            let r = runs[i], followed = i < runs.count - 1 || r.upperBound < value.length
+            let first = value.rangeOfComposedCharacterSequence(at: r.location).length
+            if r.length <= first { return followed ? nil : (0, 0) }
+            return (i > 0 ? first : 0, followed ? value.rangeOfComposedCharacterSequence(at: r.upperBound - 1).length : 0)
+        }
+        // a lone letter that stays the same needs no paste; one that changes stops it all, before anything is pasted
+        let order = runs.indices.filter { runs[$0].length > 0 && !(lettersLeft($0) == nil && pieces[$0].plain() == value.substring(with: runs[$0])) }.reversed().map { $0 }
+        if let i = order.first(where: { lettersLeft($0) == nil }) {
+            return finish(false, "piece \(i + 1) is too short to select without what's after it")
+        }
         note("tidy up in \(appName) around \(runs.count - 1) pictures: \(order.count) pieces, blank lines \(blankLines ? "added" : "left to the box")")
         var blank = blankLines
         func step(_ k: Int) {
             guard k < order.count else { return finish(true, "") }
             let i = order[k], range = runs[i], piece = pieces[i]
             guard range.upperBound <= value.length, !piece.lines.isEmpty else { return finish(false, "piece \(i + 1) is empty") }
-            // A selection that starts right after a picture takes the picture too (the two share a position), and
-            // the paste would delete it. So text after a picture is selected from its second letter, and the one
-            // letter left in front is deleted after the paste. The end of the box's last text is the same when only
-            // pictures follow, and there Chrome doesn't even report the picture as selected: its last letter waits too.
-            let first = value.rangeOfComposedCharacterSequence(at: range.location).length
-            let last = value.rangeOfComposedCharacterSequence(at: range.upperBound - 1).length
-            let afterPicture = i > 0 && range.length > first
-            let beforePicture = i < runs.count - 1 && runs[(i + 1)...].allSatisfy { $0.length == 0 }
-            let head = afterPicture ? first : 0, tail = beforePicture ? last : 0
-            guard range.length > head + tail else { return finish(false, "piece \(i + 1) is too short to select without the picture beside it") }
+            guard let (head, tail) = lettersLeft(i) else { return finish(false, "piece \(i + 1) is too short") }
             let sel = NSRange(location: range.location + head, length: range.length - head - tail)
             let below = value.length - sel.upperBound
             let old = value.substring(with: sel)
