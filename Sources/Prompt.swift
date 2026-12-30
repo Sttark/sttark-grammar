@@ -61,6 +61,7 @@ final class PromptRewriter {
         }
     }
     var access = SelectionAccess.live
+    var pictures = PictureAccess()
     private(set) var presentation = "hidden"
 
     /// The exact changed span, with character boundaries kept intact for emoji and other UTF-16 text.
@@ -134,6 +135,10 @@ final class PromptRewriter {
         let token = generation
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let focused = AX.focused() ?? frontPID.flatMap { AX.focusedByLooking($0) }
+        if let around = pictures.find() {
+            guard !around.text.isEmpty else { return show(message: "Nothing selected. Select some text and try again.") }
+            return run(around.text, selection: nil, model: model, around: around)
+        }
         if let el = focused, AX.pid(el) != getpid(),
            let text = Selection.selectedText(el), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             run(text, selection: Selection(element: el, text: text, range: AX.selectedRange(el), value: AX.string(el, kAXValueAttribute)), model: model)
@@ -179,7 +184,8 @@ final class PromptRewriter {
         } ?? []
     }
 
-    func run(_ text: String, selection: Selection?, model: Model) {
+    /// With a picture in the selection (`around`), only the text around it is replaced.
+    func run(_ text: String, selection: Selection?, model: Model, around: PictureSelection? = nil) {
         guard text.count <= 20000 else {
             show(message: "Select at most 20,000 characters so the full request can be preserved.")
             return
@@ -188,7 +194,7 @@ final class PromptRewriter {
         show(message: purpose.working, working: true)
         task = Task {
             do {
-                let (reply, input, output) = try await Checker.ask(system: purpose.system, schema: purpose.schema, text: text, model: model)
+                let (reply, input, output) = try await Checker.ask(system: purpose.system + (around?.rule ?? ""), schema: purpose.schema, text: text, model: model)
                 guard let result = reply[purpose.responseKey] as? String, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw CheckError.badReply("The rewritten text was empty.")
                 }
@@ -196,6 +202,22 @@ final class PromptRewriter {
                 await MainActor.run {
                     guard self.generation == token else { return }
                     self.used(input, output, model)
+                    if let around {
+                        self.pictures.replace(around, result) { replaced in
+                            guard self.generation == token else { return }
+                            guard replaced else {
+                                self.show(message: self.purpose.resultTitle, result: PictureSelection.withoutMarks(result))
+                                return
+                            }
+                            self.monitorFurtherInput()
+                            self.showNotice("\(self.purpose.success), pictures kept", undo: { [weak self] in
+                                self?.pictures.undo { ok in
+                                    self?.showNotice(ok ? "Rewrite undone" : "Text changed — use Command-Z to undo", undo: nil)
+                                }
+                            })
+                        }
+                        return
+                    }
                     guard let selection else {
                         self.show(message: self.purpose.resultTitle, result: result)
                         return

@@ -80,6 +80,8 @@ If the text can't be edited, like a web page, a card shows the Chinese and the E
 
 Either way the Chinese is also copied. Select Chinese text and you get English instead.
 
+Pictures in the selection stay where they are: only the text around them is replaced, piece by piece. One Command-Z right after takes all of it back; once you type something, Command-Z goes one step at a time. A list beside a picture is replaced line by line, so it stays a real list. If the app can't tell where the pictures sit, your text is left as it is and the Chinese is copied.
+
 Translation uses Claude Opus 5.5, which wrote the most natural Chinese in testing. If its safety check declines a message, Sonnet 5.5 and then Haiku 4.5 get it instead, and the log notes the reason. A short message costs about half a cent.
 
 ### Read aloud
@@ -151,6 +153,8 @@ Select text, then use the shortcut or menu action. Change or disable either shor
 
 When the original selection is still available, the rewrite replaces it in one paste. A compact **Undo** notice lasts 10 seconds; later typing or clicks elsewhere dismiss it to protect subsequent edits. You can also use the host app's normal Command-Z.
 
+Pictures in the selection stay, the same way as in Translate. The notice then has no **Undo**; use Command-Z.
+
 Both commands edit directly, including in editors that only expose selection through Copy. Neither opens a full result window. If the selection has changed, you switched apps, or replacement cannot be completed, the rewrite is copied and a compact notice offers Command-V; the app does not overwrite unrelated text. Starting either action cancels the other; Escape or Cancel cancels pending work. Selections over 20,000 characters are rejected rather than truncated.
 
 ## Uninstall
@@ -186,7 +190,7 @@ This builds the app into `~/Applications` and opens it. Without the Sttark signi
 
 ### Offline regression checks
 
-Run `./Tests/run.sh` with Apple's command line tools installed. The checks use mocked Anthropic responses and cover both rewrite actions, shortcut settings, cancellation, clipboard-only selection handling, and Undo protection. They make no live API calls.
+Run `./Tests/run.sh` with Apple's command line tools installed. The checks use mocked Anthropic responses and cover both rewrite actions, shortcut settings, cancellation, clipboard-only selection handling, Undo protection, and pictures in a selection staying in place. They make no live API calls.
 
 ### Releases
 
@@ -199,6 +203,7 @@ Every change to the app's code on `main` (`Sources`, `Resources`, `Info.plist`, 
 - `Sources/Controller.swift`: main loop, where underlines and the dot go, hover cards, fixes, tidy-ups, keys, menu
 - `Sources/UI.swift`: underline overlay, hover card, the corner dot and its card
 - `Sources/Translate.swift`: the right-click translate item and its card. It's declared under `NSServices` in `Info.plist`.
+- `Sources/Pictures.swift`: keeps the pictures in a selection when Translate or a rewrite replaces the text around them
 - `Sources/Speak.swift`: read aloud. It streams audio from OpenAI's realtime voice model over a WebSocket and plays it as it arrives, with a fresh audio engine for each read so it follows the current speaker.
 - `Sources/Shortcuts.swift`: the shortcuts you can change and how they're saved
 - `Sources/Update.swift`: the hourly update check and the install that runs by itself, where the keys are saved, and carrying settings over from the app's old name (ClaudeGrammar)

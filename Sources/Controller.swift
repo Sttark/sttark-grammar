@@ -36,6 +36,9 @@ final class Controller: NSObject, NSMenuDelegate {
     var issues: [Issue] = []
     var lastChange = Date.distantPast
     var editing = false
+    /// The last change around pictures, while one Command-Z can still take all of it back.
+    var pictureUndo: PictureUndo?
+    var takingBack = false
 
     // checks
     var cache: [String: [Issue]] = [:]          // paragraph text -> issues, ranges relative to the paragraph
@@ -170,7 +173,9 @@ final class Controller: NSObject, NSMenuDelegate {
             rewriter.used = { [weak self] input, output, model in
                 self?.recordUsage(CheckResult(issues: [], inputTokens: input, outputTokens: output), model: model)
             }
+            rewriter.pictures = pictureAccess
         }
+        translator.pictures = pictureAccess
         // a click in another app (anywhere but the dot and its card) closes the dot's card
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.dotCardOpen else { return }
@@ -946,6 +951,7 @@ final class Controller: NSObject, NSMenuDelegate {
     func showDotCard(pinned: Bool) {
         if dotCardOpen { dotPinned = dotPinned || pinned; return }
         hideCard()
+        if let el = element, let t = tidy, !editing { dropIfPicturesChanged(el, t) }
         let checking = isChecking
         let rich = element.map { !AX.children($0).isEmpty } ?? false
         let layout: DotCardView.Layout = tidy != nil ? .offer : tagSkipped.contains(value as String) ? .tagged : pictureSkipped.contains(value as String) ? .picture : !tidyEligible ? .short : tidyChecking ? .checking : .fine
@@ -1296,8 +1302,23 @@ final class Controller: NSObject, NSMenuDelegate {
         return "…\(ctx)[\(String(x[p..<(x.count - s)]))] -> [\(String(y[p..<(y.count - s)]))]".debugDescription
     }
 
+    /// A tidy-up is kept by the message's text, which doesn't show its pictures. With a picture added or taken out
+    /// since, it no longer fits: drop it, so the message is checked again with the pictures it has now.
+    @discardableResult
+    func dropIfPicturesChanged(_ el: AXUIElement, _ t: Tidy) -> Bool {
+        let pics = pictureSplit(el)
+        if let pics, pics.runs.isEmpty { return false }             // couldn't be placed: applyTidy says so
+        guard t.split(pictures: pics.map { $0.runs.count - 1 } ?? 0) == nil, value.range(of: "[picture ").location == NSNotFound else { return false }
+        note("tidy: the pictures in \(appName) changed since the check; checking again")
+        tidyCache[value as String] = nil
+        tidyWithFixes = nil
+        tidyChecked.remove(value as String)
+        updateStatus()
+        return true
+    }
+
     func applyTidy() {
-        guard let el = element, let t = tidy, !editing else { return }
+        guard let el = element, let t = tidy, !editing, !dropIfPicturesChanged(el, t) else { return }
         tidyWanted = t.plain(blankLines: false)
         // pictures stay where they are: only the text around them is replaced
         if let pics = pictureSplit(el) {
@@ -1575,27 +1596,31 @@ final class Controller: NSObject, NSMenuDelegate {
     /// are. A box's text shows a picture only as an empty line, so they're found in the box's parts, in order.
     /// Emoji and the faces on mention chips are pictures too, but small ones: only something bigger than a line
     /// of text counts. Nil when there's no picture; an empty list when the runs can't be found in the text.
-    struct PictureSplit { var runs: [NSRange]; var text: String }
+    struct PictureSplit {
+        var runs: [NSRange]; var text: String
+        var inItem: [Bool] = []             // for each picture: it sits inside a list
+        var lists: [Bool] = []              // for each run: it has text in a real list, not typed bullets
+    }
 
     func pictureSplit(_ el: AXUIElement) -> PictureSplit? {
         var seen = 0, quoted = false, pictures = 0
-        var groups: [[String]] = [[]]
-        func walk(_ e: AXUIElement) {
+        var groups: [[String]] = [[]], inItem: [Bool] = [], lists = [false]
+        func walk(_ e: AXUIElement, _ inList: Bool) {
             seen += 1
             guard seen < 4000, !quoted else { return }
             if Self.isQuoteBlock(e) { quoted = true; return }
             let role = AX.string(e, kAXRoleAttribute) ?? ""
-            if role == "AXImage", let f = AX.frame(e), f.height >= 32 || f.width >= 48 { pictures += 1; groups.append([]); return }
+            if role == "AXImage", let f = AX.frame(e), f.height >= 32 || f.width >= 48 { pictures += 1; groups.append([]); inItem.append(inList); lists.append(false); return }
             if role == "AXStaticText" {
                 guard let t = AX.string(e, kAXValueAttribute) else { return }
                 if Diff.quoteStart((t + "\n") as NSString) != nil || t.contains("Forwarded message") { quoted = true; return }
                 let k = t.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !k.isEmpty { groups[groups.count - 1].append(k) }
+                if !k.isEmpty { groups[groups.count - 1].append(k); if inList { lists[lists.count - 1] = true } }
                 return
             }
-            AX.children(e).forEach(walk)
+            AX.children(e).forEach { walk($0, inList || role == "AXList") }
         }
-        walk(el)
+        walk(el, false)
         guard pictures > 0 else { return nil }
         let shown = displayText(el) as NSString
         var runs: [NSRange] = [], parts: [String] = [], from = 0, shownFrom = 0
@@ -1609,13 +1634,15 @@ final class Controller: NSObject, NSMenuDelegate {
             let s1 = find(value, z, s0.location), d1 = find(shown, z, d0.location)
             guard s1.location != NSNotFound, d1.location != NSNotFound else { return PictureSplit(runs: [], text: "") }
             runs.append(NSRange(location: s0.location, length: s1.upperBound - s0.location))
-            parts.append(shown.substring(with: NSRange(location: d0.location, length: d1.upperBound - d0.location)))
+            // a list that starts the run has its first bullet outside it, but Claude has to see that it's a list
+            let marker = PictureSelection.markerBefore(runs.last!, in: value)
+            parts.append(value.substring(with: NSRange(location: s0.location - marker, length: marker)) + shown.substring(with: NSRange(location: d0.location, length: d1.upperBound - d0.location)))
             from = s1.upperBound
             shownFrom = d1.upperBound
         }
         var text = parts[0]
         for (i, p) in parts.dropFirst().enumerated() { text += (text.isEmpty ? "" : "\n\n") + "[picture \(i + 1)]" + (p.isEmpty ? "" : "\n\n" + p) }
-        return PictureSplit(runs: runs, text: text)
+        return PictureSplit(runs: runs, text: text, inItem: inItem, lists: lists)
     }
 
     /// Every chip comes before anything you wrote, with only spaces and line breaks around them.
@@ -1630,67 +1657,115 @@ final class Controller: NSObject, NSMenuDelegate {
     var pIsSpaced: Set<String> = []
 
     /// Tidy up around pictures: each tidied piece goes over its run of text, the last one first so the places of
-    /// the ones above don't move. The pictures are never selected. If a run can't be selected exactly, it stops
-    /// there; what's already pasted stays, and Command-Z takes it back.
-    func applyTidyAroundPictures(_ el: AXUIElement, _ pieces: [Tidy], runs: [NSRange], blankLines: Bool) {
+    /// the ones above don't move. The pictures are never selected. If a piece can't be selected exactly or doesn't go
+    /// in, what's already in is taken back. One Command-Z takes all of it back too.
+    /// Translate and the rewrites go in the same way, as plain text (not `formatted`).
+    func applyTidyAroundPictures(_ el: AXUIElement, _ pieces: [Tidy], runs: [NSRange], blankLines: Bool, formatted: Bool = true, done: ((Bool) -> Void)? = nil) {
+        let undo = PictureUndo(element: el, before: value as String)
+        pictureUndo = nil
         func finish(_ ok: Bool, _ why: String) {
+            guard ok || undo.steps.isEmpty else {
+                note("tidy up stopped: \(why); putting the text back")
+                return takeBack(undo) { _ in done?(false) }
+            }
             refresh(el)
             lastChange = Date()
             lastOwnEdit = Date()
             editing = false
+            if ok, !undo.steps.isEmpty { undo.after = value as String; pictureUndo = undo }
             note(ok ? "tidy up done around \(runs.count - 1) picture\(runs.count == 2 ? "" : "s")" : "tidy up stopped: \(why)")
-            if ok { watchAfterTidy(el) }
+            if ok && formatted { watchAfterTidy(el) }
             updateStatus()
+            done?(ok)
         }
         // a run that's empty (a picture at the very start) can't take new text
         if let i = runs.indices.first(where: { runs[$0].length == 0 && !pieces[$0].lines.isEmpty }) {
             return finish(false, "there's text to put where piece \(i + 1) has none")
         }
-        let order = runs.indices.filter { runs[$0].length > 0 }.reversed().map { $0 }
+        let edits = PictureEdit.edits(pieces, runs: runs, in: value, split: pictureSplit(el), formatted: formatted)
+        // A selection that starts right after a picture takes the picture too (the two share a position), and the
+        // paste would delete it. So text after a picture is selected from its second letter, and the one letter left
+        // in front is deleted after the paste. Nil when there's no second letter.
+        func letterLeft(_ e: PictureEdit) -> Int? {
+            guard e.run > 0, e.range.location == runs[e.run].location else { return 0 }
+            let first = value.rangeOfComposedCharacterSequence(at: e.range.location).length
+            return e.range.length > first ? first : nil
+        }
+        // a lone letter that stays the same needs no paste; one that changes stops it all, before anything is pasted
+        let order = Array(edits.filter { !(letterLeft($0) == nil && $0.text.plain() == value.substring(with: $0.range)) }.reversed())
+        if let e = order.first(where: { letterLeft($0) == nil }) {
+            return finish(false, "piece \(e.run + 1) is too short to select without the picture before it")
+        }
         note("tidy up in \(appName) around \(runs.count - 1) pictures: \(order.count) pieces, blank lines \(blankLines ? "added" : "left to the box")")
         var blank = blankLines
         func step(_ k: Int) {
             guard k < order.count else { return finish(true, "") }
-            let i = order[k], range = runs[i], piece = pieces[i]
+            let edit = order[k], i = edit.run, range = edit.range, piece = edit.text
             guard range.upperBound <= value.length, !piece.lines.isEmpty else { return finish(false, "piece \(i + 1) is empty") }
-            // A selection that starts right after a picture takes the picture too (the two share a position), and
-            // the paste would delete it. So text after a picture is selected from its second letter, and the one
-            // letter left in front is deleted after the paste.
-            let afterPicture = i > 0 && range.length > 1
-            let sel = afterPicture ? NSRange(location: range.location + 1, length: range.length - 1) : range
-            let old = value.substring(with: sel)
-            select(el, sel, expect: old, loose: true) { ok in
+            guard let head = letterLeft(edit) else { return finish(false, "piece \(i + 1) is too short") }
+            let sel = NSRange(location: range.location + head, length: range.length - head)
+            // only bold is new: the text can't show that it's in, but the selection goes away
+            let same = head == 0 && piece.plain() == value.substring(with: range)
+            selectToLastLetter(el, sel) { ok in
                 guard ok else { return finish(false, "couldn't select piece \(i + 1)") }
                 let before = AX.string(el, kAXValueAttribute)
-                let want = piece.lines[0].text.split(separator: " ").prefix(4).joined(separator: " ").lowercased()
-                self.paste(piece.plain(blankLines: blank), html: piece.html(blankLines: blank)) {
-                    Self.wait(until: { let v = AX.string(el, kAXValueAttribute) ?? ""; return v != before && v.lowercased().contains(want) }, tries: 100) { landed in
+                let want = piece.withoutMarkers.lines[0].text.split(separator: " ").prefix(4).joined(separator: " ").lowercased()
+                let changed = { same ? (AX.string(el, kAXSelectedTextAttribute) ?? "").isEmpty : AX.string(el, kAXValueAttribute) != before }
+                let html = edit.html(blank)
+                self.paste(piece.plain(blankLines: blank), html: html, landed: changed) {
+                    guard changed() else { return finish(false, "piece \(i + 1) didn't go in") }
+                    undo.steps.append(same)
+                    Self.wait(until: { changed() && (AX.string(el, kAXValueAttribute) ?? "").lowercased().contains(want) }, tries: 100) { landed in
                         guard landed else { return finish(false, "piece \(i + 1) didn't show") }
                         self.refresh(el)
                         // the first piece shows whether this box spaces its own paragraphs: if an empty line now
                         // takes more than two lines, undo it and paste the rest without empty lines
-                        if blank, let gap = self.blankLineGap(el, piece), gap > 1.8 {
+                        if html != nil, blank, let gap = self.blankLineGap(el, piece), gap > 1.8 {
                             note("tidy: a blank line here is \(String(format: "%.1f", gap)) lines tall; pasting again without them")
                             self.pIsSpaced.insert(self.appID)
                             blank = false
+                            undo.steps.removeLast()
                             Self.key(6, .maskCommand)                   // Command-Z
                             return DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refresh(el); step(k) }
                         }
-                        if afterPicture {
-                            // the caret goes right after the letter left in front (between two letters, so it can't
-                            // land on the picture), and Delete takes it out
-                            self.select(el, NSRange(location: range.location + 1, length: 0))
-                            return DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                Self.key(51, [])                            // Delete
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.refresh(el); step(k + 1) }
+                        guard head > 0 else { return step(k + 1) }
+                        // the caret goes between two letters, so it can't land on the picture. In a list the letter
+                        // can be left as an item of its own; then that item goes too.
+                        let caret = range.location + head
+                        let alone = caret < self.value.length && self.value.character(at: caret) == 10
+                        self.select(el, NSRange(location: caret, length: 0))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            undo.steps += alone ? [false, false] : [false]
+                            Self.key(51, [])                                    // Delete
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                if alone { Self.key(117, []) }                  // Forward Delete
+                                DispatchQueue.main.asyncAfter(deadline: .now() + (alone ? 0.25 : 0)) { self.refresh(el); step(k + 1) }
                             }
                         }
-                        step(k + 1)
                     }
                 }
             }
         }
         step(0)
+    }
+
+    /// Selects a range that ends exactly after its last letter. A web box puts the end of a selection at the start of
+    /// what comes next, so a paste would take the line break or the picture there with it. So all but the last letter
+    /// is selected, then one more with Shift-Right, which stays on the line.
+    func selectToLastLetter(_ el: AXUIElement, _ r: NSRange, done: @escaping (Bool) -> Void) {
+        let last = value.rangeOfComposedCharacterSequence(at: r.upperBound - 1).length
+        let most = NSRange(location: r.location, length: max(0, r.length - last))
+        let text = value.substring(with: r)
+        select(el, most, expect: value.substring(with: most), loose: true) { ok in
+            guard ok else { return done(false) }
+            Self.key(124, .maskShift)
+            let words = { (s: String) in s.filter { !$0.isWhitespace } }
+            let selected = { AX.string(el, kAXSelectedTextAttribute) ?? "" }
+            Self.wait(until: { words(selected()) == words(text) && selected().last?.isNewline != true }) { ok in
+                if !ok { log("after Shift-Right selected \(selected().suffix(200).debugDescription)") }
+                done(ok)
+            }
+        }
     }
 
     /// Tidy up for an email with a forwarded or quoted email below: the tidied text goes over what you wrote above
@@ -1727,18 +1802,23 @@ final class Controller: NSObject, NSMenuDelegate {
 
     /// The message as you see it, blank lines included. Chrome-based apps leave blank lines out of the text
     /// they hand over, but their own count has one break per blank line and none for a plain line break.
-    func displayText(_ el: AXUIElement) -> String {
-        guard let box = AX.boxText(el, upTo: value.length) else { return value as String }
+    /// Only the part in `range`, when it's given.
+    func displayText(_ el: AXUIElement, in range: NSRange? = nil) -> String {
+        let range = range ?? NSRange(location: 0, length: value.length)
+        guard range.length > 0 else { return "" }
+        let asGiven = value.substring(with: range)
+        guard let box = AX.boxText(el, upTo: value.length) else { return asGiven }
         let b = box as NSString
-        if b.isEqual(to: value as String) { return value as String }
+        if b.isEqual(to: value as String) { return asGiven }
         var out: [unichar] = [], i = 0, j = 0
-        while i < value.length {
+        while i < range.upperBound {
+            if i == range.location { out = [] }
             let c = value.character(at: i)
             if j < b.length && c == b.character(at: j) { out += c == 10 ? [10, 10] : [c]; i += 1; j += 1 }
             else if c == 10 { out.append(10); i += 1 }
             else if j < b.length && b.character(at: j) == 10 { out.append(10); j += 1 }
             else if j < b.length && b.character(at: j) == 0xFFFC { j += 1 }        // a picture
-            else { return value as String }
+            else { return asGiven }
         }
         return String(utf16CodeUnits: out, count: out.count)
     }
@@ -1901,7 +1981,12 @@ final class Controller: NSObject, NSMenuDelegate {
         }
     }
 
-    static func key(_ code: CGKeyCode, _ flags: CGEventFlags) {
+    /// Tests set this, so no key press reaches the app in front.
+    static var pressKey: (CGKeyCode, CGEventFlags) -> Void = postKey
+
+    static func key(_ code: CGKeyCode, _ flags: CGEventFlags) { pressKey(code, flags) }
+
+    static func postKey(_ code: CGKeyCode, _ flags: CGEventFlags) {
         let src = CGEventSource(stateID: .combinedSessionState)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down)
@@ -1917,7 +2002,9 @@ final class Controller: NSObject, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { wait(until: ok, tries: tries - 1, then: then) }
     }
 
-    func paste(_ s: String, html: String? = nil, then: @escaping () -> Void) {
+    /// `landed` says when the paste is in; the default is when the box's text changed. With it, a slow box gets longer,
+    /// so the clipboard isn't put back before the box has read it.
+    func paste(_ s: String, html: String? = nil, landed: (() -> Bool)? = nil, then: @escaping () -> Void) {
         let pb = NSPasteboard.general
         let saved = pb.pasteboardItems?.compactMap { item -> NSPasteboardItem? in
             let copy = NSPasteboardItem()
@@ -1927,15 +2014,10 @@ final class Controller: NSObject, NSMenuDelegate {
         pb.clearContents()
         pb.setString(s, forType: .string)
         if let html { pb.setString("<meta charset=\"utf-8\">" + html, forType: .html) }
-        let src = CGEventSource(stateID: .combinedSessionState)
-        for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: down)   // V
-            e?.flags = .maskCommand
-            e?.post(tap: .cghidEventTap)
-        }
+        Self.key(9, .maskCommand)                                  // Command-V
         // put the clipboard back once the paste has landed (the box changed), or after half a second
         let before = element.flatMap { AX.string($0, kAXValueAttribute) }
-        Self.wait(until: { self.element.flatMap { AX.string($0, kAXValueAttribute) } != before }) { _ in
+        Self.wait(until: landed ?? { self.element.flatMap { AX.string($0, kAXValueAttribute) } != before }, tries: landed == nil ? 33 : 100) { _ in
             pb.clearContents()
             if !saved.isEmpty { pb.writeObjects(saved) }
             then()
@@ -1976,6 +2058,7 @@ final class Controller: NSObject, NSMenuDelegate {
         let code = e.getIntegerValueField(.keyboardEventKeycode)
         let f = e.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
         if recordingShortcut { return false }
+        if takesUndo(e, code, f) { return true }
         // Messages pastes a copy's formatted version and shows each paragraph as one line, so a copy from the
         // Claude app loses its blank lines. When the copy has paragraphs, paste its plain version instead, which
         // keeps them. (Our own paste comes back through here with only the plain version, so it passes.)
