@@ -1666,33 +1666,40 @@ final class Controller: NSObject, NSMenuDelegate {
         if let i = runs.indices.first(where: { runs[$0].length == 0 && !pieces[$0].lines.isEmpty }) {
             return finish(false, "there's text to put where piece \(i + 1) has none")
         }
+        // each paste, first to last: a whole piece, or one line of it where the text has a list
+        struct Edit { let run: Int, range: NSRange, text: Tidy }
+        var edits: [Edit] = []
+        for i in runs.indices where runs[i].length > 0 {
+            let inItem = PictureSelection.markerBefore(runs[i], in: value) > 0
+            if !formatted || inItem, let lines = PictureSelection.listLines(runs[i], pieces[i], in: value) {
+                edits += lines.map { Edit(run: i, range: $0.0, text: $0.1) }
+            } else {
+                // the first line goes into the list item the piece starts in, which has its own bullet
+                edits.append(Edit(run: i, range: runs[i], text: inItem && !formatted ? pieces[i].withoutMarkers : pieces[i]))
+            }
+        }
         // A selection that starts right after a picture takes the picture too (the two share a position), and the
         // paste would delete it. So text after a picture is selected from its second letter, and the one letter left
-        // in front is deleted after the paste. The end is the same: Chrome puts it at the start of what comes next, so
-        // the paste takes the line break too, or a picture at the end of the box, which Chrome doesn't even report as
-        // selected. So with anything after a piece, its last letter waits too. Nil when it's too short for that.
-        func lettersLeft(_ i: Int) -> (head: Int, tail: Int)? {
-            let r = runs[i], followed = i < runs.count - 1 || r.upperBound < value.length
-            let first = value.rangeOfComposedCharacterSequence(at: r.location).length
-            if r.length <= first { return followed ? nil : (0, 0) }
-            return (i > 0 ? first : 0, followed ? value.rangeOfComposedCharacterSequence(at: r.upperBound - 1).length : 0)
+        // in front is deleted after the paste. Nil when there's no second letter.
+        func letterLeft(_ e: Edit) -> Int? {
+            guard e.run > 0, e.range.location == runs[e.run].location else { return 0 }
+            let first = value.rangeOfComposedCharacterSequence(at: e.range.location).length
+            return e.range.length > first ? first : nil
         }
         // a lone letter that stays the same needs no paste; one that changes stops it all, before anything is pasted
-        let order = runs.indices.filter { runs[$0].length > 0 && !(lettersLeft($0) == nil && pieces[$0].plain() == value.substring(with: runs[$0])) }.reversed().map { $0 }
-        if let i = order.first(where: { lettersLeft($0) == nil }) {
-            return finish(false, "piece \(i + 1) is too short to select without what's after it")
+        let order = Array(edits.filter { !(letterLeft($0) == nil && $0.text.plain() == value.substring(with: $0.range)) }.reversed())
+        if let e = order.first(where: { letterLeft($0) == nil }) {
+            return finish(false, "piece \(e.run + 1) is too short to select without the picture before it")
         }
         note("tidy up in \(appName) around \(runs.count - 1) pictures: \(order.count) pieces, blank lines \(blankLines ? "added" : "left to the box")")
         var blank = blankLines
         func step(_ k: Int) {
             guard k < order.count else { return finish(true, "") }
-            let i = order[k], range = runs[i], piece = pieces[i]
+            let i = order[k].run, range = order[k].range, piece = order[k].text
             guard range.upperBound <= value.length, !piece.lines.isEmpty else { return finish(false, "piece \(i + 1) is empty") }
-            guard let (head, tail) = lettersLeft(i) else { return finish(false, "piece \(i + 1) is too short") }
-            let sel = NSRange(location: range.location + head, length: range.length - head - tail)
-            let below = value.length - sel.upperBound
-            let old = value.substring(with: sel)
-            select(el, sel, expect: old, loose: true) { ok in
+            guard let head = letterLeft(order[k]) else { return finish(false, "piece \(i + 1) is too short") }
+            let sel = NSRange(location: range.location + head, length: range.length - head)
+            selectToLastLetter(el, sel) { ok in
                 guard ok else { return finish(false, "couldn't select piece \(i + 1)") }
                 let before = AX.string(el, kAXValueAttribute)
                 let want = piece.lines[0].text.split(separator: " ").prefix(4).joined(separator: " ").lowercased()
@@ -1709,25 +1716,43 @@ final class Controller: NSObject, NSMenuDelegate {
                             Self.key(6, .maskCommand)                   // Command-Z
                             return DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refresh(el); step(k) }
                         }
-                        // each letter left goes with the caret between two letters, so it can't land on a picture
-                        func deleteLetter(at caret: Int, _ key: CGKeyCode, then: @escaping () -> Void) {
-                            self.select(el, NSRange(location: caret, length: 0))
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                Self.key(key, [])
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.refresh(el); then() }
+                        guard head > 0 else { return step(k + 1) }
+                        // the caret goes between two letters, so it can't land on the picture. In a list the letter
+                        // can be left as an item of its own; then that item goes too.
+                        let caret = range.location + head
+                        let alone = caret < self.value.length && self.value.character(at: caret) == 10
+                        self.select(el, NSRange(location: caret, length: 0))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            Self.key(51, [])                                    // Delete
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                if alone { Self.key(117, []) }                  // Forward Delete
+                                DispatchQueue.main.asyncAfter(deadline: .now() + (alone ? 0.25 : 0)) { self.refresh(el); step(k + 1) }
                             }
                         }
-                        func deleteFirst() {
-                            guard head > 0 else { return step(k + 1) }
-                            deleteLetter(at: range.location + head, 51) { step(k + 1) }                 // Delete
-                        }
-                        guard tail > 0 else { return deleteFirst() }
-                        deleteLetter(at: self.value.length - below, 117, then: deleteFirst)             // Forward Delete
                     }
                 }
             }
         }
         step(0)
+    }
+
+    /// Selects a range that ends exactly after its last letter. A web box puts the end of a selection at the start of
+    /// what comes next, so a paste would take the line break or the picture there with it. So all but the last letter
+    /// is selected, then one more with Shift-Right, which stays on the line.
+    func selectToLastLetter(_ el: AXUIElement, _ r: NSRange, done: @escaping (Bool) -> Void) {
+        let last = value.rangeOfComposedCharacterSequence(at: r.upperBound - 1).length
+        let most = NSRange(location: r.location, length: max(0, r.length - last))
+        let text = value.substring(with: r)
+        select(el, most, expect: value.substring(with: most), loose: true) { ok in
+            guard ok else { return done(false) }
+            Self.key(124, .maskShift)
+            let words = { (s: String) in s.filter { !$0.isWhitespace } }
+            let selected = { AX.string(el, kAXSelectedTextAttribute) ?? "" }
+            Self.wait(until: { words(selected()) == words(text) && selected().last?.isNewline != true }) { ok in
+                if !ok { log("after Shift-Right selected \(selected().suffix(200).debugDescription)") }
+                done(ok)
+            }
+        }
     }
 
     /// Tidy up for an email with a forwarded or quoted email below: the tidied text goes over what you wrote above

@@ -67,6 +67,44 @@ struct PictureSelection {
         return runs + [NSRange(location: from, length: value.length - from)]
     }
 
+    /// The length of the bullet or number at the start of a line, typed or from a real list.
+    static func marker(_ line: String) -> Int {
+        let r = (line as NSString).range(of: #"^\s*(?:[•◦▪■○‣*-]|\d+[.)]|[A-Za-z][.)])\s+(?=\S)"#, options: .regularExpression)
+        return r.location == NSNotFound ? 0 : r.length
+    }
+
+    /// The length of the bullet or number right before a run. A real list's isn't in the run, as it can't be selected.
+    static func markerBefore(_ r: NSRange, in value: NSString) -> Int {
+        guard r.length > 0 else { return 0 }
+        let start = value.lineRange(for: NSRange(location: r.location, length: 0)).location
+        let n = marker(value.substring(with: NSRange(location: start, length: r.upperBound - start)))
+        return n > 0 && start + n == r.location ? n : 0
+    }
+
+    /// A run with a list in it, line by line: where each line's text sits, without its bullet, and what goes there.
+    /// Each goes in on its own, so the list stays a list and the lines around it stay out of it. Nil when there's no
+    /// list, or when the new text has another number of lines. Lines that stay the same are left out.
+    static func listLines(_ run: NSRange, _ piece: Tidy, in value: NSString) -> [(NSRange, Tidy)]? {
+        var old: [NSRange] = [], at = run.location, list = markerBefore(run, in: value) > 0
+        for line in value.substring(with: run).components(separatedBy: "\n") {
+            let length = (line as NSString).length, n = marker(line)
+            if n > 0 { list = true }
+            if !line.allSatisfy(\.isWhitespace) { old += cut([NSRange(location: at, length: length)], to: NSRange(location: at + n, length: length - n), in: value) }
+            at += length + 1
+        }
+        guard list, old.count == piece.lines.count else { return nil }
+        return zip(old, piece.withoutMarkers.lines).compactMap { r, l in
+            let t = l.text.trimmingCharacters(in: .whitespaces)
+            if t == value.substring(with: r), !piece.bold.contains(where: t.contains) { return nil }
+            return (r, Tidy(lines: [Tidy.Line(text: t, marker: nil, blankBefore: false)], bold: piece.bold, summary: ""))
+        }
+    }
+
+    /// The text without the bullets of empty list items: those have no text, so they're in no run.
+    static func withoutEmptyItems(_ s: String) -> String {
+        s.replacingOccurrences(of: #"(?m)^[ \t]*(?:[•◦▪■○‣]|\d+\.)[ \t]*$"#, with: "", options: .regularExpression)
+    }
+
     static func isBlank(_ c: unichar) -> Bool { Unicode.Scalar(c).map(CharacterSet.whitespacesAndNewlines.contains) ?? false }
 
     /// Where the selected text sits in ours, found by its letters: the match nearest to `near`. Chrome counts the
@@ -102,6 +140,13 @@ extension Tidy {
             blank = false
         }
         self.init(lines: lines, bold: [], summary: "")
+    }
+
+    /// The same lines without the bullets and numbers written in front of them.
+    var withoutMarkers: Tidy {
+        var t = self
+        for i in t.lines.indices { t.lines[i].text = (t.lines[i].text as NSString).substring(from: PictureSelection.marker(t.lines[i].text)) }
+        return t
     }
 }
 
@@ -142,11 +187,17 @@ extension Controller {
         }
         guard marked || besidePicture else { return nil }
         // everything selected has to be in a run: text in a quoted email below, say, isn't
-        guard PictureSelection.letters(value.substring(with: range)) == PictureSelection.letters(runs.map(value.substring(with:)).joined()) else {
+        guard PictureSelection.letters(PictureSelection.withoutEmptyItems(value.substring(with: range))) == PictureSelection.letters(runs.map { r in
+            let n = PictureSelection.markerBefore(r, in: value), from = r.location - n
+            return value.substring(with: from >= range.location ? NSRange(location: from, length: r.length + n) : r)
+        }.joined()) else {
             note("pictures: the selection in \(appName) reaches past the text around its pictures")
             return unplaced
         }
-        return PictureSelection(element: el, value: value, selected: raw, runs: runs, texts: runs.map { displayText(el, in: $0) }, whole: whole)
+        return PictureSelection(element: el, value: value, selected: raw, runs: runs, texts: runs.map { r in
+            let n = PictureSelection.markerBefore(r, in: value)
+            return value.substring(with: NSRange(location: r.location - n, length: n)) + displayText(el, in: r)
+        }, whole: whole)
     }
 
     /// Puts Claude's text over the selected text around the pictures. Nothing is pasted when the selection changed

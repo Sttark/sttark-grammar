@@ -87,6 +87,7 @@ Controller.pressKey = { code, flags in
         case (9, .maskCommand): box.pasteAsPlainText(nil)
         case (51, []): box.deleteBackward(nil)
         case (117, []): box.deleteForward(nil)
+        case (124, .maskShift): box.moveRightAndModifySelection(nil)
         default: check(false, "unexpected key \(code)")
         }
     }
@@ -277,6 +278,20 @@ check(controller.picturesInSelection() == nil, "a few words away from the pictur
 print("PASS Chrome: a selection away from the pictures goes the usual way")
 
 chromeCase("two letters between pictures", "\(one)\n#\nOK\n#\nThanks", "请检查这个零件。\n#\n好的\n#\n谢谢")
+
+let list = "Do this:\n• Check width\n• Count rolls\n#\nThanks"
+MockAnthropic.reply = { toChinese($0).replacingOccurrences(of: "Do this:", with: "请做：").replacingOccurrences(of: "Check width", with: "检查宽度").replacingOccurrences(of: "Count rolls", with: "清点卷数") }
+chromeCase("a list right above a picture", list, "请做：\n• 检查宽度\n• 清点卷数\n#\n谢谢")
+let listed = "Do this:\n• Check width\n• Count rolls" as NSString, all = NSRange(location: 0, length: listed.length)
+let lines = PictureSelection.listLines(all, Tidy(asWritten: "请做：\n- 检查宽度\n- 清点卷数"), in: listed)
+check(lines?.map { listed.substring(with: $0.0) } == ["Do this:", "Check width", "Count rolls"] && lines?.map { $0.1.plain() } == ["请做：", "检查宽度", "清点卷数"], "list lines \(String(describing: lines))")
+check(PictureSelection.listLines(all, Tidy(asWritten: "请做：\n- 检查宽度"), in: listed) == nil, "a list went line by line with a line missing")
+check(PictureSelection.listLines(NSRange(location: 0, length: 5), Tidy(asWritten: "a\nb"), in: "a b\nc") == nil, "text with no list went line by line")
+// a real list's first bullet isn't in the run
+let item = PictureSelection.listLines(NSRange(location: 11, length: listed.length - 11), Tidy(asWritten: "• 检查宽度\n• 清点卷数"), in: listed)
+check(item?.map { listed.substring(with: $0.0) } == ["Check width", "Count rolls"] && item?.map { $0.1.plain() } == ["检查宽度", "清点卷数"], "first item \(String(describing: item))")
+print("PASS a list goes in line by line, without its bullets")
+MockAnthropic.reply = toChinese
 
 // Tidy up, with its answer put in as if Claude's check had come back
 func offer(_ given: String, _ tidied: String) {
