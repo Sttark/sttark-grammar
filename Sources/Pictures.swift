@@ -81,22 +81,28 @@ struct PictureSelection {
         return n > 0 && start + n == r.location ? n : 0
     }
 
-    /// A run with a list in it, line by line: where each line's text sits, without its bullet, and what goes there.
-    /// Each goes in on its own, so the list stays a list and the lines around it stay out of it. Nil when there's no
-    /// list, or when the new text has another number of lines. Lines that stay the same are left out.
-    static func listLines(_ run: NSRange, _ piece: Tidy, in value: NSString) -> [(NSRange, Tidy)]? {
-        var old: [NSRange] = [], at = run.location, list = markerBefore(run, in: value) > 0
+    /// Where each line's text sits in a run, without its bullet. Empty lines are left out.
+    static func lines(_ run: NSRange, in value: NSString) -> [NSRange] {
+        var out: [NSRange] = [], at = run.location
         for line in value.substring(with: run).components(separatedBy: "\n") {
             let length = (line as NSString).length, n = marker(line)
-            if n > 0 { list = true }
-            if !line.allSatisfy(\.isWhitespace) { old += cut([NSRange(location: at, length: length)], to: NSRange(location: at + n, length: length - n), in: value) }
+            if !line.allSatisfy(\.isWhitespace) { out += cut([NSRange(location: at, length: length)], to: NSRange(location: at + n, length: length - n), in: value) }
             at += length + 1
         }
+        return out
+    }
+
+    /// A run with a list in it, line by line: where each line's text sits, and what goes there. Each goes in on its
+    /// own, so the list stays a list and the lines around it stay out of it. Nil when there's no list, or when the new
+    /// text has another number of lines. Lines that stay the same are left out.
+    static func listLines(_ run: NSRange, _ piece: Tidy, in value: NSString, inList: Bool = false) -> [(NSRange, Tidy)]? {
+        let old = lines(run, in: value)
+        let list = inList || markerBefore(run, in: value) > 0 || value.substring(with: run).components(separatedBy: "\n").contains { marker($0) > 0 }
         guard list, old.count == piece.lines.count else { return nil }
-        return zip(old, piece.withoutMarkers.lines).compactMap { r, l in
-            let t = l.text.trimmingCharacters(in: .whitespaces)
-            if t == value.substring(with: r), !piece.bold.contains(where: t.contains) { return nil }
-            return (r, Tidy(lines: [Tidy.Line(text: t, marker: nil, blankBefore: false)], bold: piece.bold, summary: ""))
+        return zip(old, piece.lines.indices).compactMap { r, i in
+            let l = piece.line(i)
+            if l.lines[0].text == value.substring(with: r), !piece.bold.contains(where: l.lines[0].text.contains) { return nil }
+            return (r, l)
         }
     }
 
@@ -122,10 +128,75 @@ struct PictureSelection {
     static func letters(_ s: String) -> String { s.filter { !$0.isWhitespace && $0 != "\u{FFFC}" } }
 }
 
+/// One paste around the pictures: a whole piece, or one line of it.
+struct PictureEdit {
+    let run: Int, range: NSRange, text: Tidy
+    /// The formatted copy, given whether blank lines are added; nil for plain text only.
+    var html: (Bool) -> String? = { _ in nil }
+
+    /// A line that goes inside a line: no paragraph of its own.
+    init(line: Tidy, run: Int, range: NSRange) {
+        (self.run, self.range, text) = (run, range, line)
+        if line.bold.contains(where: line.lines[0].text.contains) {
+            html = { _ in String(line.html().dropFirst(3).dropLast(4)) }        // without <p> and </p>
+        }
+    }
+
+    init(_ text: Tidy, run: Int, range: NSRange, rich: Tidy?) {
+        (self.run, self.range, self.text) = (run, range, text)
+        if let rich { html = { rich.html(blankLines: $0) } }
+    }
+
+    /// Every paste, first to last. A list goes in line by line when the number of lines is the same. When it isn't, the
+    /// piece goes in whole, with real lists where the box has them, but a line that shares its list item with a
+    /// picture still goes in on its own: that item stays, and the rest would end up in a list inside the list.
+    static func edits(_ pieces: [Tidy], runs: [NSRange], in value: NSString, split: Controller.PictureSplit?, formatted: Bool) -> [PictureEdit] {
+        let known = split.map { $0.runs.count == runs.count && $0.inItem.count == runs.count - 1 } ?? false
+        return runs.indices.filter { runs[$0].length > 0 }.flatMap { i -> [PictureEdit] in
+            let after = known && i > 0 && split!.inItem[i - 1], before = known && i < runs.count - 1 && split!.inItem[i]
+            var run = runs[i], piece = pieces[i]
+            var inItem = PictureSelection.markerBefore(run, in: value) > 0
+            guard !piece.lines.isEmpty else { return [PictureEdit(piece, run: i, range: run, rich: nil)] }
+            if !formatted || inItem || after || before, let lines = PictureSelection.listLines(run, piece, in: value, inList: after || before) {
+                return lines.map { PictureEdit(line: $0.1, run: i, range: $0.0) }
+            }
+            var old = PictureSelection.lines(run, in: value), first: [PictureEdit] = [], last: [PictureEdit] = []
+            if after, old.count > 1, piece.lines.count > 1 {
+                first = [PictureEdit(line: piece.line(0), run: i, range: old.removeFirst())]
+                piece.lines.removeFirst()
+            }
+            if before, old.count > 1, piece.lines.count > 1 {
+                last = [PictureEdit(line: piece.line(piece.lines.count - 1), run: i, range: old.removeLast())]
+                piece.lines.removeLast()
+            }
+            // the whole run, or what's left of it
+            if !first.isEmpty { run = NSRange(location: old[0].location, length: run.upperBound - old[0].location) }
+            if !last.isEmpty { run.length = old.last!.upperBound - run.location }
+            if !first.isEmpty { inItem = PictureSelection.markerBefore(run, in: value) > 0; piece.lines[0].blankBefore = false }
+            // one line in the picture's own item becomes more: plain lines make an item each
+            let shares = after && first.isEmpty || before && last.isEmpty
+            var rich = formatted ? piece : piece.withLists
+            if inItem, rich.lines[0].marker == nil { rich.lines[0].marker = rich.lines.first { $0.marker != nil }?.marker ?? "- " }
+            let useRich = !shares && (formatted || known && split!.lists[i])
+            let plain = shares || inItem && !formatted ? piece.withoutMarkers : piece
+            return first + [PictureEdit(plain, run: i, range: run, rich: useRich ? rich : nil)] + last
+        }
+    }
+}
+
+/// What one Command-Z takes back after a change around pictures: the box keeps each paste as a change of its own.
+final class PictureUndo {
+    let element: AXUIElement, before: String
+    var after = ""
+    var steps: [Bool] = []          // each change, oldest first; true when it left the words as they were (only bold)
+    init(element: AXUIElement, before: String) { self.element = element; self.before = before }
+}
+
 /// How Translate and the rewrites reach the box's pictures; the controller fills it in.
 struct PictureAccess {
     var find: () -> PictureSelection? = { nil }
     var replace: (PictureSelection, String, @escaping (Bool) -> Void) -> Void = { _, _, done in done(false) }
+    var undo: (@escaping (Bool) -> Void) -> Void = { done in done(false) }
 }
 
 extension Tidy {
@@ -142,10 +213,34 @@ extension Tidy {
         self.init(lines: lines, bold: [], summary: "")
     }
 
-    /// The same lines without the bullets and numbers written in front of them.
+    /// The same lines without the bullets and numbers in front of them.
     var withoutMarkers: Tidy {
         var t = self
-        for i in t.lines.indices { t.lines[i].text = (t.lines[i].text as NSString).substring(from: PictureSelection.marker(t.lines[i].text)) }
+        for i in t.lines.indices {
+            t.lines[i].text = (t.lines[i].text as NSString).substring(from: PictureSelection.marker(t.lines[i].text))
+            t.lines[i].marker = nil
+        }
+        return t
+    }
+
+    /// The same lines with written bullets and numbers as a real list's.
+    var withLists: Tidy {
+        var t = self
+        for i in t.lines.indices where t.lines[i].marker == nil {
+            let text = t.lines[i].text as NSString, n = PictureSelection.marker(t.lines[i].text)
+            guard n > 0 else { continue }
+            t.lines[i].marker = text.substring(to: n).contains(where: \.isNumber) ? "1. " : "- "
+            t.lines[i].text = text.substring(from: n)
+        }
+        return t
+    }
+
+    /// One line on its own, without its bullet.
+    func line(_ i: Int) -> Tidy {
+        var t = Tidy(lines: [lines[i]], bold: bold, summary: "")
+        // a tidied line has its bullet apart from its text already
+        if t.lines[0].marker == nil { t = t.withoutMarkers }
+        t.lines[0] = Line(text: t.lines[0].text.trimmingCharacters(in: .whitespaces), marker: nil, blankBefore: false)
         return t
     }
 }
@@ -156,6 +251,10 @@ extension Controller {
                       replace: { [weak self] p, reply, done in
                           guard let self else { return done(false) }
                           self.replaceAroundPictures(p, with: reply, done: done)
+                      },
+                      undo: { [weak self] done in
+                          guard let self, let u = self.pictureUndo, self.canTakeBack(u) else { return done(false) }
+                          self.takeBack(u, done: done)
                       })
     }
 
@@ -217,6 +316,57 @@ extension Controller {
         editing = true
         let runs = zip(p.runs, pieces).map { $1.lines.isEmpty ? NSRange(location: $0.location, length: 0) : $0 }
         applyTidyAroundPictures(el, pieces, runs: runs, blankLines: true, formatted: false, done: done)
+    }
+
+    func canTakeBack(_ u: PictureUndo) -> Bool {
+        guard !editing, let el = AX.focused(), CFEqual(el, u.element) else { return false }
+        return AX.string(el, kAXValueAttribute) == u.after
+    }
+
+    /// Command-Z right after a change around pictures takes all of it back. Once you type, it's the box's own again.
+    func takesUndo(_ e: CGEvent, _ code: Int64, _ f: CGEventFlags) -> Bool {
+        guard pictureUndo != nil || takingBack, e.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return false }
+        if code == 6 && f == .maskCommand {
+            if takingBack { return true }
+            if let u = pictureUndo, canTakeBack(u) {
+                takingBack = true
+                DispatchQueue.main.async { self.takeBack(u) { _ in } }
+                return true
+            }
+        }
+        // copying, selecting all, Esc and the arrows change nothing
+        let harmless = f == .maskCommand && [0, 8].contains(code) || [53, 123, 124, 125, 126].contains(code)
+        // what you type somewhere else doesn't change this box either
+        if !harmless, let u = pictureUndo, AX.focused().map({ CFEqual($0, u.element) }) ?? false { pictureUndo = nil }
+        return false
+    }
+
+    /// Sends Command-Z until the box has its old text back, and never more often than it was changed.
+    func takeBack(_ u: PictureUndo, done: @escaping (Bool) -> Void) {
+        pictureUndo = nil
+        takingBack = true
+        editing = true
+        hideCard()
+        let text = { AX.string(u.element, kAXValueAttribute) }
+        func back() {
+            // at the old text, only changes that left the words alone can still be there
+            guard let same = u.steps.last, same || text() != u.before else {
+                let ok = text() == u.before
+                note("undo around pictures \(ok ? "done" : "stopped before the old text was back")")
+                refresh(u.element)
+                lastChange = Date()
+                lastOwnEdit = Date()
+                takingBack = false
+                editing = false
+                updateStatus()
+                return done(ok)
+            }
+            u.steps.removeLast()
+            let was = text()
+            Self.key(6, .maskCommand)
+            Self.wait(until: { !same && text() != was }, tries: same ? 7 : 33) { _ in back() }
+        }
+        back()
     }
 
     /// Reads the box now, watched or not: the menu's actions also work in a skipped app or while paused.

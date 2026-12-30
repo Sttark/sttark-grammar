@@ -80,7 +80,7 @@ If the text can't be edited, like a web page, a card shows the Chinese and the E
 
 Either way the Chinese is also copied. Select Chinese text and you get English instead.
 
-Pictures in the selection stay where they are: only the text around them is replaced, piece by piece, so Command-Z takes it back in more than one step. A list beside a picture is replaced line by line, so it stays a real list. If the app can't tell where the pictures sit, your text is left as it is and the Chinese is copied.
+Pictures in the selection stay where they are: only the text around them is replaced, piece by piece. One Command-Z right after takes all of it back; once you type something, Command-Z goes one step at a time. A list beside a picture is replaced line by line, so it stays a real list. If the app can't tell where the pictures sit, your text is left as it is and the Chinese is copied.
 
 Translation uses Claude Opus 5.5, which wrote the most natural Chinese in testing. If its safety check declines a message, Sonnet 5.5 and then Haiku 4.5 get it instead, and the log notes the reason. A short message costs about half a cent.
 

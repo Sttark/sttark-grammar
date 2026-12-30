@@ -209,9 +209,12 @@ final class PromptRewriter {
                                 self.show(message: self.purpose.resultTitle, result: PictureSelection.withoutMarks(result))
                                 return
                             }
-                            // it went in piece by piece, so there's no one change for Undo to take back
                             self.monitorFurtherInput()
-                            self.showNotice("\(self.purpose.success), pictures kept", undo: nil)
+                            self.showNotice("\(self.purpose.success), pictures kept", undo: { [weak self] in
+                                self?.pictures.undo { ok in
+                                    self?.showNotice(ok ? "Rewrite undone" : "Text changed — use Command-Z to undo", undo: nil)
+                                }
+                            })
                         }
                         return
                     }

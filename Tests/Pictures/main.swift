@@ -81,10 +81,17 @@ check(AX.testBox != nil, "can't read this test's own text box: \(AX.attr(AXUIEle
 let controller = Controller()
 let menu = NSStatusBar.system.statusItem(withLength: 0)
 controller.statusItem = menu
+var pastes = 0, lostPaste = 0       // the paste with this number never lands
 Controller.pressKey = { code, flags in
     DispatchQueue.main.async {              // like a real key press, it lands a moment later
         switch (code, flags) {
-        case (9, .maskCommand): box.pasteAsPlainText(nil)
+        case (9, .maskCommand):
+            pastes += 1
+            if pastes == lostPaste { return }
+            box.breakUndoCoalescing()
+            box.pasteAsPlainText(nil)
+            box.breakUndoCoalescing()
+        case (6, .maskCommand): box.undoManager?.undo()
         case (51, []): box.deleteBackward(nil)
         case (117, []): box.deleteForward(nil)
         case (124, .maskShift): box.moveRightAndModifySelection(nil)
@@ -279,6 +286,51 @@ print("PASS Chrome: a selection away from the pictures goes the usual way")
 
 chromeCase("two letters between pictures", "\(one)\n#\nOK\n#\nThanks", "请检查这个零件。\n#\n好的\n#\n谢谢")
 
+/// A Command-Z as the keyboard sends it; true when the app takes it.
+func commandZ(_ code: CGKeyCode = 6, _ flags: CGEventFlags = .maskCommand) -> Bool {
+    let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
+    e.flags = flags
+    e.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+    return controller.takesUndo(e, Int64(code), flags)
+}
+let three = "\(one)\n#\n\(two)\n#\nThanks"
+func undoCase(_ name: String, _ act: () -> Void) {
+    box.undoManager?.removeAllActions()
+    fill(three)
+    act()
+}
+undoCase("one Command-Z") {
+    let was = box.string, had = pictures()
+    check(translate() && box.string != was, "not replaced")
+    check(commandZ(), "Command-Z wasn't taken")
+    spin { !controller.takingBack }
+    check(box.string == was && zip(pictures(), had).allSatisfy { $0 === $1 }, "after Command-Z the box has \(box.string.debugDescription)")
+    check(!commandZ(), "a second Command-Z was taken")
+}
+undoCase("typing first") {
+    check(translate(), "not replaced")
+    check(!commandZ(8) && controller.pictureUndo != nil, "copying ended the undo")
+    check(!commandZ(0, []) && !commandZ(), "Command-Z was taken after typing")
+}
+undoCase("typing somewhere else first") {
+    let was = box.string, here = AX.testBox
+    check(translate(), "not replaced")
+    AX.testBox = AXUIElementCreateApplication(getpid())
+    check(!commandZ(0, []) && !commandZ(), "Command-Z was taken from somewhere else")
+    AX.testBox = here
+    check(commandZ(), "typing somewhere else ended the undo")
+    spin { !controller.takingBack }
+    check(box.string == was, "after typing somewhere else and Command-Z the box has \(box.string.debugDescription)")
+}
+undoCase("a lost paste") {
+    let was = box.string
+    lostPaste = pastes + 2
+    check(!translate(), "said it was replaced")
+    lostPaste = 0
+    check(box.string == was && !controller.editing, "after a lost paste the box has \(box.string.debugDescription)")
+}
+print("PASS one Command-Z takes it all back, and so does a paste that never lands")
+
 let list = "Do this:\n• Check width\n• Count rolls\n#\nThanks"
 MockAnthropic.reply = { toChinese($0).replacingOccurrences(of: "Do this:", with: "请做：").replacingOccurrences(of: "Check width", with: "检查宽度").replacingOccurrences(of: "Count rolls", with: "清点卷数") }
 chromeCase("a list right above a picture", list, "请做：\n• 检查宽度\n• 清点卷数\n#\n谢谢")
@@ -290,7 +342,18 @@ check(PictureSelection.listLines(NSRange(location: 0, length: 5), Tidy(asWritten
 // a real list's first bullet isn't in the run
 let item = PictureSelection.listLines(NSRange(location: 11, length: listed.length - 11), Tidy(asWritten: "• 检查宽度\n• 清点卷数"), in: listed)
 check(item?.map { listed.substring(with: $0.0) } == ["Check width", "Count rolls"] && item?.map { $0.1.plain() } == ["检查宽度", "清点卷数"], "first item \(String(describing: item))")
-print("PASS a list goes in line by line, without its bullets")
+/// The pastes for a real list whose last item has a picture in it.
+func edits(_ tidied: Tidy, _ formatted: Bool) -> [String] {
+    let split = Controller.PictureSplit(runs: [all, NSRange(location: listed.length, length: 0)], text: "", inItem: [true], lists: [true, false])
+    return PictureEdit.edits([tidied, Tidy(asWritten: "")], runs: split.runs, in: listed, split: split, formatted: formatted)
+        .map { listed.substring(with: $0.range) + " > " + ($0.html(true) ?? $0.text.plain()) }
+}
+check(edits(Tidy("Do:\n- Width\n- Rolls", summary: ""), true) == ["Do this: > Do:", "Check width > Width", "Count rolls > Rolls"], "\(edits(Tidy("Do:\n- Width\n- Rolls", summary: ""), true))")
+for (t, formatted) in [(Tidy("Now\nDo:\n- Width\n- Rolls", summary: ""), true), (Tidy(asWritten: "Now\nDo:\n• Width\n• Rolls"), false)] {
+    let got = edits(t, formatted)
+    check(got.count == 2 && got[0].hasPrefix("Do this:\n• Check width > <p>Now</p>") && got[0].hasSuffix("<ul><li>Width</li></ul>") && got[1] == "Count rolls > Rolls", "\(got)")
+}
+print("PASS a list goes in line by line, or as a real list, and never inside the picture's item")
 MockAnthropic.reply = toChinese
 
 // Tidy up, with its answer put in as if Claude's check had come back
