@@ -84,6 +84,7 @@ Controller.pressKey = { code, flags in
         switch (code, flags) {
         case (9, .maskCommand): box.pasteAsPlainText(nil)
         case (51, []): box.deleteBackward(nil)
+        case (117, []): box.deleteForward(nil)
         default: check(false, "unexpected key \(code)")
         }
     }
@@ -163,5 +164,113 @@ check(controller.picturesInSelection()?.text == "", "a picture alone counts as t
 fill("Text\n#", select: NSRange(location: 0, length: 4))
 check(controller.picturesInSelection() == nil, "a picture outside the selection counted")
 print("PASS a selection with no picture goes the usual way")
+
+// MARK: Chrome
+
+/// Reports the box the way Chrome does. Its text leaves out pictures and blank lines. Its positions leave out
+/// pictures and line breaks, but count a blank line as one. The selected text has each picture as U+FFFC, and so does
+/// the selection's length, so its range ends too far. A picture at the very end of the box is left out of the selected
+/// text, though a paste takes it. A position beside a picture is on both sides of it: a selection that starts there
+/// takes the picture in, and so does one that ends at the end of the box's text.
+final class ChromeBox: NSView {
+    var all: NSString { box.string as NSString }
+    var shown: String { box.string.replacingOccurrences(of: mark, with: "").split(separator: "\n").joined(separator: "\n") }
+    /// The places in the real box that Chrome's positions count.
+    var counted: [Int] {
+        (0..<all.length).filter { i in
+            let c = all.character(at: i)
+            return c != 0xFFFC && (c != 10 || i == 0 || all.character(at: i - 1) == 10)
+        }
+    }
+    /// A position in Chrome's count -> the first and the last place in the real box that it can be.
+    func places(_ p: Int) -> (Int, Int) {
+        let c = counted
+        return (p == 0 ? 0 : c[p - 1] + 1, p == c.count ? all.length : c[p])
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func isAccessibilitySelectorAllowed(_ s: Selector) -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .textArea }
+    override func accessibilityValue() -> Any? { shown }
+    override func setAccessibilityValue(_ v: Any?) {}
+    override func accessibilityNumberOfCharacters() -> Int { (shown as NSString).length }
+    override func accessibilityString(for r: NSRange) -> String? {
+        let c = counted.map { all.character(at: $0) }
+        return NSMaxRange(r) > c.count ? nil : String(utf16CodeUnits: Array(c[r.location..<NSMaxRange(r)]), count: r.length)
+    }
+    override func accessibilitySelectedText() -> String? {
+        let r = box.selectedRange(), s = all.substring(with: r)
+        guard r.upperBound == all.length, s.hasSuffix(mark) else { return s }
+        return String(s.reversed().drop { String($0) == mark || $0.isWhitespace }.reversed())
+    }
+    override func accessibilitySelectedTextRange() -> NSRange {
+        let start = box.selectedRange().location
+        return NSRange(location: counted.filter { $0 < start }.count, length: (accessibilitySelectedText()! as NSString).length)
+    }
+    override func setAccessibilitySelectedTextRange(_ r: NSRange) {
+        let count = counted.count
+        guard r.upperBound <= count else { return }
+        let (first, last) = places(r.location)
+        let picture = all.range(of: mark, range: NSRange(location: first, length: last - first)).location
+        let a = picture == NSNotFound ? last : picture
+        let z = r.length == 0 ? a : r.upperBound == count ? all.length : places(r.upperBound).0
+        box.setSelectedRange(NSRange(location: a, length: max(0, z - a)))
+    }
+    var parts: [NSAccessibilityElement] = []        // kept, or they're gone before they're read
+    override func accessibilityChildren() -> [Any]? {
+        var out: [NSAccessibilityElement] = []
+        func add(_ role: NSAccessibility.Role, _ value: String?) {
+            let e = NSAccessibilityElement()
+            e.setAccessibilityRole(role)
+            e.setAccessibilityParent(self)
+            e.setAccessibilityFrame(NSRect(x: 0, y: 0, width: 80, height: role == .image ? 60 : 14))
+            if let value { e.setAccessibilityValue(value) }
+            out.append(e)
+        }
+        for line in box.string.components(separatedBy: "\n") where !line.isEmpty {
+            for (k, part) in line.components(separatedBy: mark).enumerated() {
+                if k > 0 { add(.image, nil) }
+                if !part.isEmpty { add(.staticText, part) }
+            }
+        }
+        parts = out
+        return out
+    }
+}
+
+let chromeWindow = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 500, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+let chrome = ChromeBox(frame: chromeWindow.contentView!.bounds)
+chromeWindow.contentView!.addSubview(chrome)
+window.orderOut(nil)
+chromeWindow.orderBack(nil)
+RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+AX.testBox = (AX.attr(AXUIElementCreateApplication(getpid()), kAXWindowsAttribute) as? [AXUIElement])?.compactMap(textArea).first
+check(AX.testBox.map { AX.children($0).count } != nil && AX.string(AX.testBox!, kAXValueAttribute) == chrome.shown, "can't read the Chrome-like box")
+
+MockAnthropic.reply = toChinese
+let one = "Please check this part.", two = "The hole is too small."
+/// Translates part of a box and checks what's in it after.
+func chromeCase(_ name: String, _ given: String, selected: Int? = nil, _ want: String) {
+    fill(given, select: selected.map { NSRange(location: 0, length: $0) })
+    let had = pictures()
+    check(translate(), "\(name): not replaced; box has \(box.string.debugDescription)")
+    check(box.string == want.replacingOccurrences(of: "#", with: mark), "\(name): box has \(box.string.debugDescription)")
+    check(pictures().count == had.count && zip(pictures(), had).allSatisfy { $0 === $1 }, "\(name): the pictures changed")
+    print("PASS Chrome: \(name)")
+}
+chromeCase("a picture with text on both sides", "\(one)\n#\n\(two)", "请检查这个零件。\n#\n孔太小了。")
+chromeCase("more text below the selection", "\(one)\n#\n\(two)\nThanks", selected: 48, "请检查这个零件。\n#\n孔太小了。\nThanks")
+chromeCase("a picture at the end of the box", "\(one)\n#", "请检查这个零件。\n#")
+chromeCase("a picture right after the text, at the end", "\(one)#", "请检查这个零件。#")
+chromeCase("two pictures in a row", "\(one)\n#\n#\n\(two)", "请检查这个零件。\n#\n#\n孔太小了。")
+chromeCase("a picture with only an empty line after it", "\(one)\n#\n\n", "请检查这个零件。\n#\n\n")
+chromeCase("text between pictures and one at the end", "\(one)\n#\n\(two)\n#", "请检查这个零件。\n#\n孔太小了。\n#")
+fill("\(one)\n#\n\(two)\nThanks", select: NSRange(location: 7, length: 5))
+check(controller.picturesInSelection() == nil, "a few words away from the picture counted as having it")
+print("PASS Chrome: a selection away from the pictures goes the usual way")
+
+let indented = "Steps:\n- One\n    - Deeper"
+check(Tidy(asWritten: indented).plain() == indented, "indents lost: \(Tidy(asWritten: indented).plain().debugDescription)")
+print("PASS indents stay")
 
 if let clipboard { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(clipboard, forType: .string) }

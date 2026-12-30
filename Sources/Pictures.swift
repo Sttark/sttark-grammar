@@ -31,7 +31,11 @@ struct PictureSelection {
         guard !filled.isEmpty, let cut = Tidy(asWritten: reply).split(pictures: filled.count - 1),
               cut.allSatisfy({ !$0.lines.isEmpty }) else { return nil }
         var out = texts.map { _ in Tidy(asWritten: "") }
-        for (i, piece) in zip(filled, cut) where piece.plain() != Tidy(asWritten: texts[i]).plain() { out[i] = piece }
+        for (i, var piece) in zip(filled, cut) {
+            // a piece starts at its run's first letter, after any indent
+            piece.lines[0].text = String(piece.lines[0].text.drop(while: \.isWhitespace))
+            if piece.plain() != Tidy(asWritten: texts[i]).plain() { out[i] = piece }
+        }
         return out
     }
 
@@ -43,13 +47,12 @@ struct PictureSelection {
 
     /// Each run cut to the selection, without the spaces and line breaks at its ends.
     static func cut(_ runs: [NSRange], to selection: NSRange, in value: NSString) -> [NSRange] {
-        let blank = { (i: Int) in Unicode.Scalar(value.character(at: i)).map(CharacterSet.whitespacesAndNewlines.contains) ?? false }
         return runs.map { run in
             let r = NSIntersectionRange(run, selection)
             guard r.length > 0 else { return NSRange(location: run.location, length: 0) }
             var a = r.location, z = r.upperBound
-            while a < z, blank(a) { a += 1 }
-            while z > a, blank(z - 1) { z -= 1 }
+            while a < z, isBlank(value.character(at: a)) { a += 1 }
+            while z > a, isBlank(value.character(at: z - 1)) { z -= 1 }
             return NSRange(location: a, length: z - a)
         }
     }
@@ -64,6 +67,20 @@ struct PictureSelection {
         return runs + [NSRange(location: from, length: value.length - from)]
     }
 
+    static func isBlank(_ c: unichar) -> Bool { Unicode.Scalar(c).map(CharacterSet.whitespacesAndNewlines.contains) ?? false }
+
+    /// Where the selected text sits in ours, found by its letters: the match nearest to `near`. Chrome counts the
+    /// pictures in a selection's length but not in its positions, so its range ends too far.
+    static func locate(_ selected: String, near: Int, in value: NSString) -> NSRange? {
+        let want = selected.utf16.filter { $0 != 0xFFFC && !isBlank($0) }
+        let at = (0..<value.length).filter { value.character(at: $0) != 0xFFFC && !isBlank(value.character(at: $0)) }
+        guard !want.isEmpty, at.count >= want.count else { return nil }
+        let have = at.map { value.character(at: $0) }
+        let starts = (0...(have.count - want.count)).filter { s in want.indices.allSatisfy { have[s + $0] == want[$0] } }
+        guard let s = starts.min(by: { abs(at[$0] - near) < abs(at[$1] - near) }) else { return nil }
+        return NSRange(location: at[s], length: at[s + want.count - 1] + 1 - at[s])
+    }
+
     static func letters(_ s: String) -> String { s.filter { !$0.isWhitespace && $0 != "\u{FFFC}" } }
 }
 
@@ -74,13 +91,14 @@ struct PictureAccess {
 }
 
 extension Tidy {
-    /// Text line by line, just as written: list numbers and marks stay part of their lines.
+    /// Text line by line, just as written: list numbers, marks and indents stay part of their lines.
     init(asWritten text: String) {
         var lines: [Line] = [], blank = false
         for raw in text.components(separatedBy: "\n") {
             let t = raw.trimmingCharacters(in: .whitespaces)
             if t.isEmpty { blank = !lines.isEmpty; continue }
-            lines.append(Line(text: t, marker: nil, blankBefore: blank))
+            let isMark = t.range(of: #"^\[picture \d+\]$"#, options: .regularExpression) != nil
+            lines.append(Line(text: isMark ? t : String(raw.prefix(while: \.isWhitespace)) + t, marker: nil, blankBefore: blank))
             blank = false
         }
         self.init(lines: lines, bold: [], summary: "")
@@ -96,24 +114,33 @@ extension Controller {
                       })
     }
 
-    /// The selection in the box you're in, when it has a picture in it. Nil when there's none, so the selection
-    /// can be replaced whole.
+    /// The selection in the box you're in, when it has a picture in it or right beside it. Nil when there's none, so
+    /// the selection can be replaced whole.
     func picturesInSelection() -> PictureSelection? {
         guard !editing, let el = AX.focused(), AX.pid(el) != getpid() || AX.testBox != nil, isTextBox(el),
               let raw = AX.selectedRange(el), raw.length > 0 else { return nil }
-        // the box counts a picture as one character (U+FFFC)
-        let inside = AX.string(el, for: raw) ?? AX.string(el, kAXSelectedTextAttribute) ?? ""
-        guard inside.contains("\u{FFFC}") else { return nil }
         watch(el)
+        // a picture is one character (U+FFFC) in the selected text. Chrome leaves it out of the text at a range.
+        let seen = AX.string(el, kAXSelectedTextAttribute) ?? AX.string(el, for: raw) ?? ""
+        let marked = seen.contains("\u{FFFC}")
         let native = value.range(of: "\u{FFFC}").location != NSNotFound
-        guard let all = native ? PictureSelection.runsBetweenMarks(value) : pictureSplit(el)?.runs else { return nil }  // only emoji
-        let whole = inside.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if native && !marked { return nil }
+        guard let all = native ? PictureSelection.runsBetweenMarks(value) : pictureSplit(el)?.runs else { return nil }  // none, or only emoji
+        let whole = seen.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         let unplaced = PictureSelection(element: el, value: value, selected: raw, runs: [], texts: [], whole: whole)
-        guard !all.isEmpty, boxMap(el) != nil, let range = selection(el), range.upperBound <= value.length else {
+        guard !all.isEmpty, boxMap(el) != nil, let near = selection(el),
+              let range = native ? near : PictureSelection.locate(seen, near: near.location, in: value), range.upperBound <= value.length else {
             note("pictures: couldn't place the ones in the selection in \(appName)")
             return unplaced
         }
         let runs = PictureSelection.cut(all, to: range, in: value)
+        // Chrome doesn't say so when the selection takes in a picture at the end of the box, so a selection that
+        // reaches a picture counts as having it
+        let full = PictureSelection.cut(all, to: NSRange(location: 0, length: value.length), in: value)
+        let besidePicture = runs.indices.contains { i in
+            runs[i].length > 0 && (i > 0 && runs[i].location == full[i].location || i < runs.count - 1 && runs[i].upperBound == full[i].upperBound)
+        }
+        guard marked || besidePicture else { return nil }
         // everything selected has to be in a run: text in a quoted email below, say, isn't
         guard PictureSelection.letters(value.substring(with: range)) == PictureSelection.letters(runs.map(value.substring(with:)).joined()) else {
             note("pictures: the selection in \(appName) reaches past the text around its pictures")

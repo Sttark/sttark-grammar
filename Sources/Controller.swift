@@ -1659,9 +1659,16 @@ final class Controller: NSObject, NSMenuDelegate {
             guard range.upperBound <= value.length, !piece.lines.isEmpty else { return finish(false, "piece \(i + 1) is empty") }
             // A selection that starts right after a picture takes the picture too (the two share a position), and
             // the paste would delete it. So text after a picture is selected from its second letter, and the one
-            // letter left in front is deleted after the paste.
-            let afterPicture = i > 0 && range.length > 1
-            let sel = afterPicture ? NSRange(location: range.location + 1, length: range.length - 1) : range
+            // letter left in front is deleted after the paste. The end of the box's last text is the same when only
+            // pictures follow, and there Chrome doesn't even report the picture as selected: its last letter waits too.
+            let first = value.rangeOfComposedCharacterSequence(at: range.location).length
+            let last = value.rangeOfComposedCharacterSequence(at: range.upperBound - 1).length
+            let afterPicture = i > 0 && range.length > first
+            let beforePicture = i < runs.count - 1 && runs[(i + 1)...].allSatisfy { $0.length == 0 }
+            let head = afterPicture ? first : 0, tail = beforePicture ? last : 0
+            guard range.length > head + tail else { return finish(false, "piece \(i + 1) is too short to select without the picture beside it") }
+            let sel = NSRange(location: range.location + head, length: range.length - head - tail)
+            let below = value.length - sel.upperBound
             let old = value.substring(with: sel)
             select(el, sel, expect: old, loose: true) { ok in
                 guard ok else { return finish(false, "couldn't select piece \(i + 1)") }
@@ -1680,16 +1687,20 @@ final class Controller: NSObject, NSMenuDelegate {
                             Self.key(6, .maskCommand)                   // Command-Z
                             return DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refresh(el); step(k) }
                         }
-                        if afterPicture {
-                            // the caret goes right after the letter left in front (between two letters, so it can't
-                            // land on the picture), and Delete takes it out
-                            self.select(el, NSRange(location: range.location + 1, length: 0))
-                            return DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                Self.key(51, [])                            // Delete
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.refresh(el); step(k + 1) }
+                        // each letter left goes with the caret between two letters, so it can't land on a picture
+                        func deleteLetter(at caret: Int, _ key: CGKeyCode, then: @escaping () -> Void) {
+                            self.select(el, NSRange(location: caret, length: 0))
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                Self.key(key, [])
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.refresh(el); then() }
                             }
                         }
-                        step(k + 1)
+                        func deleteFirst() {
+                            guard head > 0 else { return step(k + 1) }
+                            deleteLetter(at: range.location + head, 51) { step(k + 1) }                 // Delete
+                        }
+                        guard tail > 0 else { return deleteFirst() }
+                        deleteLetter(at: self.value.length - below, 117, then: deleteFirst)             // Forward Delete
                     }
                 }
             }
@@ -1734,6 +1745,7 @@ final class Controller: NSObject, NSMenuDelegate {
     /// Only the part in `range`, when it's given.
     func displayText(_ el: AXUIElement, in range: NSRange? = nil) -> String {
         let range = range ?? NSRange(location: 0, length: value.length)
+        guard range.length > 0 else { return "" }
         let asGiven = value.substring(with: range)
         guard let box = AX.boxText(el, upTo: value.length) else { return asGiven }
         let b = box as NSString
